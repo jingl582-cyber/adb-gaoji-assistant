@@ -770,3 +770,27 @@ Android 11+ 需要**配对码**流程，注意区分两个端口：
 
 </sub>
 </div>
+
+---
+
+## 🛠 开发者：如何克隆 / 推送
+
+**克隆（国内建议走 gh-proxy 镜像）**
+
+```
+git clone https://gh-proxy.com/https://github.com/jingl582-cyber/adb-gaoji-assistant.git
+```
+
+**推送（直连 github 常被墙 → 用镜像 + token）**
+
+本机已备好一键脚本：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\JarvisBackup\gh_push.ps1 -Msg "你的提交说明"
+```
+
+脚本会：提交 → 临时带 token 走 gh-proxy 推 → 推完把 remote 改回直连（不留 token 明文）。
+
+**环境要求**：`GITHUB_PERSONAL_ACCESS_TOKEN` 环境变量（用户级）已配好；git 在 `C:\Tools\PortableGit\cmd\git.exe`。
+
+**注意**：token 权限需含 Contents: Read and write + Workflows: Read and write（仓库含 .github/workflows）。
