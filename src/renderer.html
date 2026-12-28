@@ -1,3 +1,4 @@
+);
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -44,6 +45,11 @@
           <h1 id="pageTitle">设备概览</h1>
           <p id="pageSub">查看连接状态、设备信息和常用重启操作</p>
         </div>
+        <div class="device-target-bar" id="deviceIdentity" data-state="offline" role="status" aria-live="polite" title="当前没有连接设备">
+          <span class="device-target-mark" aria-hidden="true"><i class="ph ph-device-mobile"></i></span>
+          <span class="device-target-copy"><strong id="deviceIdentityTitle">未检测到设备</strong><small id="deviceIdentitySubtitle">未连接设备 · 未连接</small></span>
+          <span class="device-target-mode" id="deviceIdentityMode">未连接</span>
+        </div>
         <div class="command-actions">
           <label class="device-picker">
             <span>当前设备</span>
@@ -70,10 +76,31 @@
               <div><dt>连接模式</dt><dd id="connectionModeText">未连接</dd></div>
               <div><dt>Android / 型号</dt><dd><span id="androidVersion">-</span> / <span id="model">-</span></dd></div>
               <div><dt>Root / Magisk</dt><dd><span id="rootStatus">未知</span> / <span id="magiskStatus">未知</span></dd></div>
-              <div><dt>槽位 / 电量</dt><dd><span id="slotText">-</span> / <span id="batteryText">未知</span></dd></div>
+              <div><dt>槽位</dt><dd><span id="slotText">-</span></dd></div>
             </dl>
             <span id="manufacturer" hidden>-</span><span id="deviceCode" hidden>-</span><span id="cpu" hidden>-</span><span id="serial" hidden>-</span>
-            <div class="battery-track" role="progressbar" aria-label="设备电量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="batteryFill"></span></div>
+            <div class="driver-hint" id="driverHint" data-visible="false">
+              <div><strong>手机已经在 Fastboot，但电脑这边的驱动没正确绑定。</strong></div>
+              <div id="driverHintText">fastboot 无法与设备通信，所以左下角显示不出 Fastboot 模式，刷机也会中断。这不是手机的问题。</div>
+              <div class="driver-hint-actions">
+                <button class="secondary-button" data-action="fastboot-driver-diagnose"><i class="ph ph-stethoscope" aria-hidden="true"></i><span>诊断驱动</span></button>
+                <button class="primary-button" data-action="fastboot-driver-fix"><i class="ph ph-wrench" aria-hidden="true"></i><span>一键修复 Fastboot 驱动</span></button>
+              </div>
+            </div>
+            <div class="battery-widget" id="batteryWidget" role="progressbar" aria-label="设备电量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="电量未知" data-tone="unknown" data-charging="false">
+              <div class="battery-glyph" aria-hidden="true">
+                <div class="battery-shell">
+                  <span class="battery-fill" id="batteryFill"></span>
+                  <span class="battery-segments"><i></i><i></i><i></i><i></i></span>
+                  <i class="ph ph-lightning battery-bolt"></i>
+                </div>
+                <span class="battery-cap"></span>
+              </div>
+              <div class="battery-readout">
+                <div class="battery-figure"><strong id="batteryText">--</strong><span class="battery-unit">%</span></div>
+                <div class="battery-meta"><span class="battery-state" id="batteryState">等待设备</span><span class="battery-detail" id="batteryDetail"></span></div>
+              </div>
+            </div>
           </section>
           <section class="recommendation-panel">
             <div><span>推荐操作</span><h2 id="recommendationTitle">先连接手机并完成 USB 调试授权</h2><p id="recommendationText">连接向导会区分未连接、未授权、ADB 和 Fastboot 状态。</p></div>
@@ -120,6 +147,27 @@
               <button class="command-tile" data-action="mirror-console"><span class="command-icon"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i></span><span class="command-copy"><strong>投屏控制台</strong><small>选择码率、分辨率和控制方式</small></span><i class="ph ph-caret-right command-arrow" aria-hidden="true"></i></button>
               <button class="command-tile" data-action="mirror-session-status"><span class="command-icon"><i class="ph ph-activity" aria-hidden="true"></i></span><span class="command-copy"><strong>投屏状态</strong><small>查看当前设备的投屏会话</small></span><i class="ph ph-caret-right command-arrow" aria-hidden="true"></i></button>
               <button class="command-tile" data-action="stop-mirror"><span class="command-icon"><i class="ph ph-stop" aria-hidden="true"></i></span><span class="command-copy"><strong>停止投屏</strong><small>只停止当前设备的投屏进程</small></span><i class="ph ph-caret-right command-arrow" aria-hidden="true"></i></button>
+            </div>
+
+            <div class="wireless-workbench" id="wirelessWorkbench">
+              <div class="wireless-workbench-head">
+                <div>
+                  <strong>无线工作台</strong>
+                  <small>设备档案只存本机，发现只读手机 IP 与本机 ARP 缓存，全程不联网。</small>
+                </div>
+                <label class="wireless-quality"><i class="ph ph-sliders-horizontal" aria-hidden="true"></i><select id="wirelessQuality" aria-label="无线投屏画质档"><option value="5g">5G 均衡档（默认，8M / 1280 / 30）</option><option value="2.4g">2.4G 稳健档（4M / 960 / 24）</option><option value="hq">高画质档（12M / 1920 / 60）</option></select></label>
+              </div>
+              <div class="tool-strip wireless-actions">
+                <button class="secondary-button" data-action="wireless-onekey"><i class="ph ph-wifi-high" aria-hidden="true"></i><span>一键无线投屏</span></button>
+                <button class="secondary-button" data-action="wireless-discover"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><span>自动发现</span></button>
+                <button class="secondary-button" data-action="wireless-reconnect"><i class="ph ph-arrows-clockwise" aria-hidden="true"></i><span>断线重连</span></button>
+                <button class="secondary-button" data-action="wireless-status"><i class="ph ph-activity" aria-hidden="true"></i><span>连接状态</span></button>
+                <button class="secondary-button" data-action="wireless-profiles"><i class="ph ph-address-book" aria-hidden="true"></i><span>刷新档案</span></button>
+                <button class="secondary-button" data-action="wireless-enable-port" data-confirm="会先用 USB 对选中手机执行 adb tcpip 5555，打开手机 Wi-Fi 上的 5555 端口并让本机连上。此后同网段其它电脑也能连这台手机，直到你点「强制断开无线投屏」或重启手机。确认继续？"><i class="ph ph-broadcast" aria-hidden="true"></i><span>开启无线投屏（打开 5555 端口）</span></button>
+                <button class="secondary-button" data-action="force-disconnect-wireless" data-confirm="这会结束本机所有投屏进程、把在线设备切回 USB 模式并断开无线连接。在别的电脑上投过屏、现在断不掉时用它。确认继续？"><i class="ph ph-plug" aria-hidden="true"></i><span>强制断开无线投屏</span></button>
+              </div>
+              <div class="wireless-profile-list" id="wirelessProfileList" role="status" aria-live="polite"></div>
+              <div class="wireless-note"><i class="ph ph-info" aria-hidden="true"></i><span>前提：adb tcpip 通常需先用 USB 连一次；Android 11+ 可点「无线配对」做到全程不插线；无 Root 也能用。插上 USB 后点「有线投屏」延迟更低，USB 断开后可点「断线重连」续到无线。</span></div>
             </div>
           </section>
         </section>
@@ -205,11 +253,13 @@
               <button class="secondary-button" data-action="fastboot-getvar-all"><i class="ph ph-list-magnifying-glass" aria-hidden="true"></i><span>Getvar 全部</span></button>
               <button class="secondary-button" data-action="fastboot-reboot"><i class="ph ph-power" aria-hidden="true"></i><span>重启到系统</span></button>
               <button class="secondary-button" data-action="reboot-fastboot"><i class="ph ph-lightning" aria-hidden="true"></i><span>重启到 Fastboot</span></button>
+              <button class="secondary-button" data-action="fastboot-driver-diagnose"><i class="ph ph-stethoscope" aria-hidden="true"></i><span>诊断驱动</span></button>
+              <button class="secondary-button" data-action="fastboot-driver-fix"><i class="ph ph-wrench" aria-hidden="true"></i><span>修复 Fastboot 驱动</span></button>
               <button class="secondary-button" data-action="open-terminal"><i class="ph ph-terminal-window" aria-hidden="true"></i><span>打开命令行</span></button>
             </div>
           </section>
           <section class="workbench-panel compact-panel tea-panel">
-            <div class="panel-caption"><div><h3>Tea 制作</h3><p>选一张你的原厂 boot，程序自动识别机型并把 Tea 核心移植进去，全程不需要你判断分区或槽位。</p></div><div class="tool-strip"><button class="primary-button" data-action="tea-boot-builder"><i class="ph ph-magic-wand" aria-hidden="true"></i><span>用原厂 boot 自动制作</span></button></div></div>
+            <div class="panel-caption"><div><h3>Tea 制作</h3><p>选一张你的原厂 boot，程序自动识别机型并把 Tea 核心移植进去，全程不需要你判断分区或槽位。内置 15 个模板已按 📌Tea和国网共存 会话考古与归档 11-12 重核订正。</p></div><div class="tool-strip"><button class="primary-button" data-action="tea-boot-builder"><i class="ph ph-magic-wand" aria-hidden="true"></i><span>用原厂 boot 自动制作</span></button><button class="secondary-button" data-action="tea-recipe-ledger"><i class="ph ph-book-open-text" aria-hidden="true"></i><span>导出成功 boot 与失败点台账</span></button></div></div>
           </section>
         </section>
 
@@ -241,6 +291,7 @@
               <button class="command-tile" data-action="install-apk-batch"><span class="command-icon"><i class="ph ph-stack-plus" aria-hidden="true"></i></span><span class="command-copy"><strong>批量安装 APK/APKS</strong><small>选择文件夹并批量安装 Android 安装包</small></span><i class="ph ph-folder-open command-arrow" aria-hidden="true"></i></button>
               <button class="command-tile" data-action="install-framework"><span class="command-icon"><i class="ph ph-puzzle-piece" aria-hidden="true"></i></span><span class="command-copy"><strong>框架安装</strong><small>安装 Xposed / LSPosed 或本地框架包</small></span><i class="ph ph-folder-open command-arrow" aria-hidden="true"></i></button>
               <button class="command-tile" data-action="install-clone-tools"><span class="command-icon"><i class="ph ph-users-three" aria-hidden="true"></i></span><span class="command-copy"><strong>安装分身工具</strong><small>安装内置用户管理与分身工具</small></span><i class="ph ph-caret-right command-arrow" aria-hidden="true"></i></button>
+              <button class="command-tile" id="openApkLibrary" type="button"><span class="command-icon"><i class="ph ph-books" aria-hidden="true"></i></span><span class="command-copy"><strong>安装包库</strong><small>扫描本地 APK/APKS，比对手机版本，勾选后批量安装</small></span><i class="ph ph-caret-right command-arrow" aria-hidden="true"></i></button>
             </div></div>
             <div class="group-band"><h3>应用管理</h3><div class="tool-strip">
               <button class="secondary-button" data-action="export-apk"><i class="ph ph-export" aria-hidden="true"></i><span>导出 APK</span></button>
@@ -272,6 +323,11 @@
             <div class="group-band"><h3>下载与管理</h3><div class="tool-strip">
               <button class="secondary-button" data-action="gms-open-downloads"><i class="ph ph-arrow-square-out" aria-hidden="true"></i><span>打开最新版下载</span></button>
               <button class="secondary-button" data-action="gms-uninstall" data-confirm="卸载谷歌三件套会移除主空间中的服务框架、Play 服务和 Play 商店，确认继续？"><i class="ph ph-trash" aria-hidden="true"></i><span>卸载谷歌三件套</span></button>
+            </div></div>
+            <div class="group-band"><h3>最新取证修复（2026-10-23 定案）</h3><div class="tool-strip">
+              <button class="secondary-button" data-action="gms-forensic-diagnose"><i class="ph ph-shield-warning" aria-hidden="true"></i><span>取证诊断谁禁了三件套</span></button>
+              <button class="secondary-button" data-action="gms-restore-teu" data-confirm="会用 /system/bin/teu 提权把 GSF、Play 服务、Play 商店重新启用（普通 shell 无权），确认继续？"><i class="ph ph-shield-check" aria-hidden="true"></i><span>teu 提权恢复三件套</span></button>
+              <button class="secondary-button" data-action="gms-block-boot-disable" data-confirm="会禁用国行 ROM 的 GoogleSwitchReceiver，让开机不再自动把三件套设回禁用状态，确认继续？"><i class="ph ph-power" aria-hidden="true"></i><span>禁止开机自动关 Google</span></button>
             </div></div>
           </section>
         </section>
@@ -329,6 +385,8 @@
         <div class="task-status-main"><i class="ph ph-check-circle" aria-hidden="true"></i><span>准备就绪</span><small id="taskStatusMeta"></small></div>
         <div class="task-status-actions">
           <button class="icon-button" id="copyTaskError" type="button" title="复制错误" aria-label="复制错误" hidden><i class="ph ph-copy" aria-hidden="true"></i></button>
+          <!-- V2.0 任务取消：用 id 绑定，不写 data-action，避免被动作审计当成未注册动作 -->
+          <button class="secondary-button" id="cancelCurrentTask" type="button" hidden title="请求中止当前任务；刷机中途中止可能留下半刷状态，请勿断开 USB"><i class="ph ph-x-circle" aria-hidden="true"></i><span>请求中止</span></button>
           <button class="secondary-button" id="openTaskCenter" type="button"><i class="ph ph-list-checks" aria-hidden="true"></i><span>任务中心</span></button>
         </div>
       </div>
@@ -355,6 +413,7 @@
       <div class="app-manager-toolbar">
         <label class="app-manager-search"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><input id="appManagerSearch" type="search" placeholder="搜索中文名称或包名" /></label>
         <label class="app-manager-sort"><i class="ph ph-sort-ascending" aria-hidden="true"></i><select id="appManagerSort" aria-label="应用排序"><option value="name-asc">名称 A-Z</option><option value="name-desc">名称 Z-A</option><option value="size-desc">空间 从大到小</option><option value="size-asc">空间 从小到大</option><option value="type-user">类型 用户优先</option><option value="type-system">类型 系统优先</option><option value="state-frozen">状态 已冻结优先</option><option value="state-enabled">状态 正常优先</option></select></label>
+        <label class="app-manager-sort app-manager-scope"><i class="ph ph-users-three" aria-hidden="true"></i><select id="appManagerScope" aria-label="写操作作用范围"><option value="primary">写操作：仅主空间</option><option value="existing">写操作：主空间 + 已有该应用的分身</option><option value="all">写操作：全部空间</option></select></label>
         <div class="app-filter-tabs" role="tablist" aria-label="应用分类">
           <button class="directory-tab active" data-app-filter="user" type="button">用户应用 <span></span></button>
           <button class="directory-tab" data-app-filter="system" type="button">系统应用 <span></span></button>
@@ -415,6 +474,19 @@
       </section>
     </section>
   </dialog>
+  <dialog class="app-manager-dialog" id="apkLibraryDialog" aria-labelledby="apkLibraryTitle">
+    <div class="modal-heading"><div><h2 id="apkLibraryTitle">安装包库</h2><p id="apkLibrarySummary">扫描本地安装包，连上手机后自动比对版本</p></div><button class="icon-button" id="closeApkLibrary" type="button" title="关闭" aria-label="关闭"><i class="ph ph-x" aria-hidden="true"></i></button></div>
+    <div class="apk-library-toolbar">
+      <button class="primary-button" id="scanApkLibrary" type="button"><i class="ph ph-magnifying-glass" aria-hidden="true"></i><span>扫描本地安装包</span></button>
+      <button class="secondary-button" id="addApkLibraryDir" type="button"><i class="ph ph-folder-plus" aria-hidden="true"></i><span>添加目录</span></button>
+      <label class="apk-library-recursive"><input id="apkLibraryRecursive" type="checkbox" /><span>含子目录</span></label>
+      <button class="primary-button" id="installApkLibrary" type="button" disabled><i class="ph ph-download-simple" aria-hidden="true"></i><span>安装选中</span></button>
+    </div>
+    <div class="apk-library-dirs" id="apkLibraryDirs">默认：桌面、下载、ADB搞机助手输出</div>
+    <div class="apk-library-message" id="apkLibraryMessage" role="status" aria-live="polite"></div>
+    <div class="apk-library-list" id="apkLibraryList" role="list" aria-label="本地安装包列表"><div class="apk-library-empty">点击「扫描本地安装包」开始</div></div>
+    <p class="apk-library-note">仅读取本机文件与设备上的已装版本，全程不联网；安装仍走原有安装流程与危险动作确认。</p>
+  </dialog>
   <dialog class="action-dialog" id="actionDialog" aria-labelledby="actionDialogTitle">
     <form id="actionDialogForm">
       <div class="modal-heading"><div><h2 id="actionDialogTitle">操作参数</h2><p id="actionDialogDescription"></p></div><button class="icon-button" id="closeActionDialog" type="button" title="关闭" aria-label="关闭"><i class="ph ph-x" aria-hidden="true"></i></button></div>
@@ -450,14 +522,20 @@
       <h2 id="installProgressTitle">正在安装</h2>
       <p id="installProgressMessage" role="status" aria-live="polite">正在准备安装，请稍候...</p>
     </div>
-    <div class="install-progress-track" id="installProgressTrack" role="progressbar" aria-label="安装进度">
-      <span></span>
+    <div class="install-progress-meter">
+      <div class="install-progress-track" id="installProgressTrack" role="progressbar" aria-label="安装进度">
+        <span></span>
+      </div>
+      <span class="install-progress-percent" id="installProgressPercent" aria-hidden="true">0%</span>
     </div>
     <button class="secondary-button install-progress-close" id="closeInstallProgress" type="button" hidden>关闭</button>
   </dialog>
   <script src="./actions.registry.js"></script>
   <script src="./slot_resolver.js"></script>
   <script src="./firmware-catalog.js"></script>
+  <script src="./device_identity.js"></script>
+  <script src="./battery_info.js"></script>
+  <script src="./install_progress.js"></script>
   <script src="./renderer.js"></script>
 </body>
-</html>
+</htm

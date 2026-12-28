@@ -1,3 +1,4 @@
+);
 /**
  * adb / fastboot 设备列表输出解析。
  *
@@ -86,4 +87,41 @@ function parseFastbootDevices(text) {
   return devices;
 }
 
-module.exports = { lines, parseAdbDevices, parseFastbootDevices, isEmulator };
+/**
+ * 判断一段 `fastboot devices` 输出是否属于「驱动异常」。
+ *
+ * ★ 真实故障形态（V2.0.4 修复）：
+ *   Windows 上 fastboot 设备被绑到 ADB 驱动而不是 WinUSB 时，
+ *   `fastboot devices` 会打印 `????????????\tfastboot` —— 看得见设备但序列号读不出来，
+ *   后续任何 getvar/flash 都直接 `Write to device failed (no link)`。
+ *   旧版把它当成"没连设备"，于是左下角永远显示"未连接"，用户完全不知道该去修驱动。
+ *
+ * @param {string} text `fastboot devices` 的原始 stdout+stderr
+ * @returns {{broken: boolean, count: number, serials: string[]}}
+ */
+function detectFastbootDriverIssue(text) {
+  const raw = String(text || '');
+  const result = { broken: false, count: 0, serials: [] };
+  // no link / 打不开设备：最典型的驱动层错误
+  if (/Write to device failed|no link|Couldn't open the USB device|LIBUSB_ERROR/i.test(raw)) {
+    result.broken = true;
+  }
+  for (const line of lines(raw)) {
+    if (line.startsWith('List of devices')) continue;
+    const parts = line.split(/\s+/).filter(Boolean);
+    if (!parts.length) continue;
+    const serial = parts[0];
+    // 序列号全是问号 = 设备枚举到了但一个字节都读不出来
+    if (/^\?+$/.test(serial)) {
+      result.broken = true;
+      result.count += 1;
+      continue;
+    }
+    result.count += 1;
+    result.serials.push(serial);
+  }
+  if (!result.broken) result.count = 0;
+  return result;
+}
+
+module.exports = { lines, parseAdbDevices, parseFastbootDevices, detectFastbootDriverIssue, isEmulator 

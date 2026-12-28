@@ -1,3 +1,4 @@
+};
 /**
  * 从 APK / APKS 中读取包名。
  *
@@ -328,4 +329,3 @@ module.exports = {
   packageNameFromApk,
   packageNameFromFile,
   listZipEntries
-};

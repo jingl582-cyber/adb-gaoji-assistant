@@ -1,3 +1,4 @@
+};
 /**
  * 动作注册表 —— 全项目动作元数据的**唯一来源**。
  *
@@ -69,4 +70,4 @@
     ADB_REQUIRED_ACTIONS,
     ACTION_CONFIRMS
   };
-});
+}

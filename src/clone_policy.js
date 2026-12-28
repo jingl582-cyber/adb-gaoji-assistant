@@ -1,4 +1,4 @@
-/**
+ };/**
  * 多用户（应用分身）感知的安装策略。
  *
  * 背景：联想 / 摩托罗拉 / 小米等机型的"应用分身"在系统里表现为多个
@@ -157,4 +157,4 @@
     buildInstalledUsersCommand,
     parseInstalledUsers
   };
-});
+}

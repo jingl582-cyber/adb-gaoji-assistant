@@ -1,3 +1,4 @@
+);
 /**
  * A/B 槽位分区名解析。
  *
@@ -295,4 +296,4 @@
     parseCurrentSlot,
     resolveFlashTarget
   };
-});
+}

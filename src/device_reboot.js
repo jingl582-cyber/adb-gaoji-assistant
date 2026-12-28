@@ -1,22 +1,8 @@
-function lines(text) {
-  return String(text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-}
-
-function parseAdbDevices(text) {
-  return lines(text)
-    .filter((line) => !line.startsWith('List of devices'))
-    .map((line) => {
-      const [serial = '', state = ''] = line.split(/\s+/, 3);
-      return { serial, state };
-    })
-    .filter((device) => device.serial);
-}
-
-function parseFastbootDevices(text) {
-  return lines(text)
-    .map((line) => ({ serial: line.split(/\s+/, 1)[0] || '', state: 'fastboot' }))
-    .filter((device) => device.serial);
-}
+);
+// 设备解析统一走 adb_parser，避免这里再养一份副本：
+// 之前本文件自带一份 parseAdbDevices，没有模拟器过滤，
+// 导致「屏蔽模拟器」只在界面上生效，重启/刷机等路径仍会把模拟器当真机。
+const { lines, parseAdbDevices, parseFastbootDevices } = require('./adb_parser');
 
 function fail(stderr, code = 2) {
   return { code, stdout: '', stderr };
@@ -98,4 +84,4 @@ function createDeviceRebooter({ adb, fastboot, log }) {
   return { detectTarget, run };
 }
 
-module.exports = { createDeviceRebooter, parseAdbDevices, parseFastbootDevices };
+module.exports = { createDeviceRebooter, parseAdbDevices, parseFastbootDevices 

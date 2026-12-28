@@ -1,3 +1,4 @@
+l>
 const pages = {
   device: ['设备概览', '查看连接状态、设备信息和常用重启操作'],
   system: ['连接与投屏', '检测连接、修复 ADB 并启动有线或无线投屏'],
@@ -35,7 +36,8 @@ const FEATURE_GROUPS = {
     'install-users-manager', 'install-aiwanji-toolbox', 'list-packages', 'export-apk', 'uninstall-package',
     'clear-app-data', 'freeze-app-user0', 'unfreeze-app-user0', 'gms-install-builtin', 'gms-fix-crash',
     'gms-persistent-fix', 'gms-deep-diagnose', 'gms-fix-app-license', 'gms-download-adapted',
-    'gms-import-local', 'gms-open-downloads', 'gms-open-google-switch', 'gms-uninstall', 'fix-tiktok-network'
+    'gms-import-local', 'gms-open-downloads', 'gms-open-google-switch', 'gms-uninstall', 'fix-tiktok-network',
+    'gms-forensic-diagnose', 'gms-restore-teu', 'gms-block-boot-disable'
   ],
   tools: [
     'adb-authorize', 'adb-reboot-system', 'reboot-system', 'reboot-recovery', 'reboot-fastboot',
@@ -43,7 +45,7 @@ const FEATURE_GROUPS = {
     'change-size', 'reset-display', 'start-freecontrol', 'start-mirror', 'start-mirror-hq',
     'start-mirror-viewonly', 'mirror-console', 'wireless-mirror', 'install-driver',
     'install-bundled-adb-driver', 'open-terminal', 'open-tools-output', 'open-lan-share', 'clone-downloads', 'open-matched-firmware',
-    'open-output', 'open-key-backup-dir'
+    'open-output', 'open-key-backup-dir', 'fastboot-driver-diagnose', 'fastboot-driver-fix'
   ],
   bootanim: [
     'bootanim-backup', 'bootanim-extract-portable', 'bootanim-check-latest-portable',
@@ -69,6 +71,7 @@ const FEATURE_LABELS = {
   'fix-adb-port': '修复 ADB 端口', 'wireless-adb': '无线 ADB', 'fix-wifi-after-flash': '刷机后修复 Wi-Fi',
   'fix-bluetooth-soft': '修复蓝牙', 'fix-voice-call-audio': '修复通话音频', 'diagnose-baseband': '基带诊断',
   'diagnose-wireless-stack': '无线栈诊断', 'edl-9008-console': '9008 救砖控制台', 'tea-clone-runtime-fix': 'Tea 分身运行修复',
+  'tea-boot-builder': '用原厂 boot 自动制作', 'tea-recipe-ledger': '导出成功 boot 与失败点台账',
   'open-qpst-tools': '打开 QPST 工具', 'install-lenovo-9008-driver': '安装联想 9008 驱动',
   'install-lenovo-deep-test': '安装联想深度测试', 'rescue-diagnose': '救砖路径分析',
   'install-apk': '安装 APK', 'install-apk-single': '单个安装 APK', 'install-apk-batch': '批量安装 APK',
@@ -85,13 +88,17 @@ const FEATURE_LABELS = {
   'gms-persistent-fix': '修复 GMS 重启失效', 'gms-deep-diagnose': 'GMS 深度诊断', 'gms-fix-app-license': '修复应用授权',
   'gms-download-adapted': '准备内置 GMS 包', 'gms-import-local': '导入本地 GMS', 'gms-open-downloads': '打开 GMS 下载目录',
   'gms-open-google-switch': '打开 Google 服务开关', 'gms-uninstall': '卸载谷歌三件套', 'fix-tiktok-network': '修复 TikTok 网络',
+  'gms-forensic-diagnose': '取证诊断谁禁了三件套', 'gms-restore-teu': 'teu 提权恢复三件套',
+  'gms-block-boot-disable': '禁止开机自动关 Google',
   'adb-authorize': '等待 ADB 授权', 'adb-reboot-system': 'ADB 重启系统', 'reboot-system': '重启系统',
   'reboot-recovery': '重启 Recovery', 'reboot-fastboot': '重启 Bootloader', 'fastboot-reboot': 'Fastboot 重启',
   'push-file': '推送文件', 'pull-path': '拉取文件', 'screenshot': '手机截图', 'screenrecord': '手机录屏',
   'change-dpi': '修改 DPI', 'change-size': '修改分辨率', 'reset-display': '恢复显示设置',
   'start-freecontrol': 'FreeControl 投屏', 'start-mirror': '开始有线投屏', 'start-mirror-hq': '高画质投屏',
   'start-mirror-viewonly': '仅显示不控制', 'mirror-console': '投屏控制台', 'mirror-session-status': '投屏状态', 'stop-mirror': '停止投屏', 'wireless-mirror': '无线投屏',
+  'wireless-enable-port': '开启无线投屏（打开 5555 端口）', 'force-disconnect-wireless': '强制断开无线投屏',
   'install-driver': '安装安卓驱动', 'install-bundled-adb-driver': '安装内置 ADB 驱动', 'open-terminal': '打开命令行',
+  'fastboot-driver-diagnose': '诊断 Fastboot 驱动', 'fastboot-driver-fix': '修复 Fastboot 驱动',
   'open-tools-output': '打开工具输出目录', 'open-lan-share': '打开局域网共享', 'clone-downloads': '打开分身下载', 'open-matched-firmware': '打开匹配固件',
   'open-output': '打开输出目录', 'open-key-backup-dir': '打开关键分区备份目录',
   'bootanim-backup': '备份开机动画', 'bootanim-extract-portable': '提取当前开机动画',
@@ -228,7 +235,19 @@ let currentPage = 'device';
 let unreadLogs = 0;
 let refreshTimer = null;
 let installProgressTimer = null;
+// V2.0.5 安装进度：由主进程 install-progress 事件驱动的当前视图。
+// finalized 用于防止 runAction 的常规收尾把已经写好的批量汇总覆盖掉。
+let installProgressView = { total: 0, index: 0, title: '', finalized: false };
+// V2.0.9 连续百分比：主进程只在真实节点上报阶段，这里在阶段区间内做平滑补间，
+// 让百分比持续往上爬（10% → 20% → …），而不是一直转圈等一个不确定的结束。
+let installPercentTicker = null;
+let installPercentStage = 'prepare';
+// V2.0.10：补间内部保留小数百分比。V2.0.9 只存整数，导致「1% / 3 秒」的慢速蠕升
+// 每帧只加 0.04 被取整吃掉，数字仍然纹丝不动 —— 必须用小数承载真实值。
+let installPercentValue = 0;
 let taskTicker = null;
+// V2.0 任务取消：仅在后端确认接受取消请求后置 true，避免竞态误标「已中止」。
+let cancelRequestedByUser = false;
 let firmwareXmlMode = 'auto';
 let latestDeviceMode = '未连接';
 let latestDeviceSerial = '';
@@ -259,10 +278,22 @@ let latestDeviceAndroid = '';
  * 未探测到（如不在 Fastboot）时为空数组，此时不猜。
  */
 let latestDevicePartitions = [];
+let latestStatusSnapshot = null;
 let logBuffer = '';
 let lastErrorMessage = '';
 const taskState = { current: null, history: [] };
 let riskConfirmResolver = null;
+// V2.0 写操作作用范围：与 app_scope_policy.js 的 SCOPES 保持一致。
+// renderer.js 是纯浏览器脚本，不能 require，因此这里内联一份标签表。
+const APP_SCOPE_LABELS = {
+  primary: '仅主空间',
+  existing: '主空间 + 已有该应用的分身',
+  all: '全部空间'
+};
+const currentAppScope = () => {
+  const value = $('appManagerScope')?.value || 'primary';
+  return Object.prototype.hasOwnProperty.call(APP_SCOPE_LABELS, value) ? value : 'primary';
+};
 const appManagerState = {
   apps: [],
   filter: 'user',
@@ -417,6 +448,10 @@ function appendLog(text) {
 }
 
 window.gaoji.onLog(appendLog);
+
+// V2.0.5 安装进度：应用管理页看不到底部日志，批量安装的「正在装哪个、
+// 成了几个」只能靠这条通道喂给进度弹窗。
+if (window.gaoji.onInstallProgress) window.gaoji.onInstallProgress(handleInstallProgress);
 
 /**
  * 刷机进度显示。
@@ -592,6 +627,9 @@ function firstDevice(status) {
 function connectionState(mode) {
   if (mode === '系统模式') return 'online';
   if (mode === 'Fastboot') return 'fastboot';
+  // 手机已在 Fastboot 但驱动不对：状态点用告警色，绝不能显示成"离线"，
+  // 否则用户以为没插好，而实际上问题出在电脑的驱动上。
+  if (mode === 'Fastboot 驱动异常') return 'driver';
   if (mode === '未授权') return 'unauthorized';
   return 'offline';
 }
@@ -615,7 +653,13 @@ function updateDeviceSelect(status) {
     option.textContent = `${device.serial} (${device.state})`;
     select.appendChild(option);
   }
-  if (devices.some((device) => device.serial === previousValue)) select.value = previousValue;
+  // V2.0.7：优先保持用户当前选择；首次加载（无历史选择）时选中"采样目标设备"，
+  // 让下拉框与下方电量/型号卡片显示的是同一台，不出现"看着 A 显示 B"。
+  if (devices.some((device) => device.serial === previousValue)) {
+    select.value = previousValue;
+  } else if (status.targetSerial && devices.some((device) => device.serial === status.targetSerial)) {
+    select.value = status.targetSerial;
+  }
 }
 
 function updateRebootAvailability() {
@@ -631,26 +675,36 @@ function updateRebootAvailability() {
 }
 
 function updateBattery(status) {
-  const batteryLine = status.props?.battery || '';
-  const match = batteryLine.match(/(\d+)/);
-  const track = document.querySelector('.battery-track');
-  if (!match) {
-    $('batteryFill').style.width = '0%';
-    $('batteryText').textContent = '未知';
-    track.setAttribute('aria-valuenow', '0');
-    return;
-  }
-  const level = Math.max(0, Math.min(100, Number(match[1])));
-  $('batteryFill').style.width = `${level}%`;
-  $('batteryText').textContent = `${level}%`;
-  track.setAttribute('aria-valuenow', String(level));
+  const info = window.BATTERY_INFO.parseBatteryInfo(status.props?.battery || '');
+  const widget = $('batteryWidget');
+  const fill = $('batteryFill');
+  widget.dataset.tone = info.tone;
+  widget.dataset.charging = String(info.charging);
+  fill.style.width = info.known ? `${Math.max(4, info.level)}%` : '0%';
+  $('batteryText').textContent = info.known ? String(info.level) : '--';
+  $('batteryState').textContent = info.statusLabel;
+  $('batteryDetail').textContent = info.detail;
+  widget.setAttribute('aria-valuenow', info.known ? String(info.level) : '0');
+  widget.setAttribute('aria-valuetext', info.known
+    ? `电量 ${info.level}%，${info.statusLabel}${info.detail ? '，' + info.detail : ''}`
+    : '电量未知');
 }
 
 function updateStatusUI(status) {
+  // V2.0.4：刷机等独占 USB 的操作期间，主进程不再探测状态，回的是上一次快照
+  // 并带 probing: true。这里必须**整块跳过渲染**——否则会把刷机前那一瞬间的
+  // 旧状态（甚至"未连接"）重新写回界面，用户看到的就是"一刷机就不显示了"。
+  // 保留界面上的最后一次有效状态，刷完自动恢复刷新。
+  if (status && status.probing) {
+    return;
+  }
+  latestStatusSnapshot = status;
   const mode = status.mode || '未连接';
   latestDeviceMode = mode;
   const state = connectionState(mode);
-  const serial = firstDevice(status);
+  // V2.0.7：序列号显示"本次状态采集的目标设备"，与电量/型号来自同一台，
+  // 避免多设备时"第二台电量 + 第一台序列号"错配。老快照无 targetSerial 时退回 firstDevice。
+  const serial = status.targetSerial || firstDevice(status);
   latestDeviceSerial = serial;
   const model = status.props?.model || '';
 
@@ -666,8 +720,16 @@ function updateStatusUI(status) {
   if (!/^[ab]$/.test(latestDeviceSlot)) latestDeviceSlot = '';
   latestDeviceAndroid = String(status.props?.android || '').trim();
   setText('slotText', latestDeviceSlot ? latestDeviceSlot.toUpperCase() : '', '-');
-  $('recommendationTitle').textContent = mode === '未连接' ? '先连接手机并完成 USB 调试授权' : mode === '未授权' ? '请在手机上确认 USB 调试授权' : mode === 'Fastboot' ? '设备已进入 Fastboot，请先核对机型和操作目标' : '设备已连接，可以选择需要执行的功能';
-  $('recommendationText').textContent = mode === '未连接' ? '连接向导会区分未连接、未授权、ADB 和 Fastboot 状态。' : status.deviceText || '设备状态已更新。';
+  const recommendationTitle = mode === '未连接' ? '先连接手机并完成 USB 调试授权'
+    : mode === '未授权' ? '请在手机上确认 USB 调试授权'
+    : mode === 'Fastboot' ? '设备已进入 Fastboot，请先核对机型和操作目标'
+    : mode === 'Fastboot 驱动异常' ? '手机在 Fastboot，需要修复电脑这边的驱动'
+    : '设备已连接，可以选择需要执行的功能';
+  $('recommendationTitle').textContent = recommendationTitle;
+  const recommendationText = mode === 'Fastboot 驱动异常'
+    ? '手机自己已经报告进入 Fastboot，但 Windows 把设备绑到了 ADB 驱动，fastboot 无法通信。点下面「一键修复 Fastboot 驱动」，不要反复拔插数据线。'
+    : mode === '未连接' ? '连接向导会区分未连接、未授权、ADB 和 Fastboot 状态。' : status.deviceText || '设备状态已更新。';
+  $('recommendationText').textContent = recommendationText;
 
   setText('manufacturer', status.props?.manufacturer);
   setText('deviceCode', status.props?.device);
@@ -677,9 +739,51 @@ function updateStatusUI(status) {
   setText('cpu', status.props?.cpu);
   setText('rootStatus', status.root?.ok ? '已授权' : mode === '系统模式' ? '未授权' : '未知', '未知');
   setText('magiskStatus', status.magisk?.state, '未知');
+  updateDriverHint(status);
   updateBattery(status);
   updateDeviceSelect(status);
   updateRebootAvailability();
+  updateDeviceIdentity(status);
+}
+
+/**
+ * 驱动异常提示条 —— V2.0.4。
+ *
+ * 只在主进程判定为「Fastboot 驱动异常」时显示。以前这种情况会被渲染成
+ * 「未连接」，用户反复拔插数据线、换口、重启手机都修不好，因为问题在电脑侧。
+ * 这里把原因和两个可点的修复按钮直接摆出来，不需要用户去猜。
+ */
+function updateDriverHint(status) {
+  const hint = $('driverHint');
+  if (!hint) return;
+  const issue = status.driverIssue;
+  const visible = status.mode === 'Fastboot 驱动异常' || Boolean(issue);
+  hint.dataset.visible = visible ? 'true' : 'false';
+  if (!visible) return;
+  const text = $('driverHintText');
+  if (text) {
+    const detail = issue?.hint || status.deviceText || '';
+    const count = issue?.brokenCount ? `（本次检测到 ${issue.brokenCount} 个无法通信的设备）` : '';
+    text.textContent = `${detail}${count}`;
+  }
+}
+
+// V2.0「以设备为中心」：常驻设备身份条。切到刷机/引导刷入页后仍能看到当前操作目标，
+// 避免 100+ 动作里认错手机。文案由 device_identity.js（UMD 纯函数）统一计算，
+// 这里只负责把结果写进 DOM（全程 textContent，不拼接 HTML）。
+function updateDeviceIdentity(status) {
+  const api = window.DEVICE_IDENTITY;
+  const bar = $('deviceIdentity');
+  if (!api || !bar) return;
+  const selected = $('deviceSelect')?.value || '';
+  const info = api.describeIdentity(status, selected);
+  bar.dataset.state = info.state;
+  $('deviceIdentityTitle').textContent = info.title;
+  $('deviceIdentitySubtitle').textContent = info.subtitle;
+  $('deviceIdentityMode').textContent = api.STATE_LABELS[info.state] || '未连接';
+  bar.title = info.hasTarget
+    ? `当前操作目标：${info.serial}${info.fromSelection ? '（手动选择）' : '（自动检测）'}`
+    : '当前没有连接设备，写入类操作请先连接并核对';
 }
 
 function setTaskStatus(state, message) {
@@ -756,6 +860,15 @@ function beginTask(label, action, total = 0) {
   }
   taskState.current = { label, action, state: 'running', message: '正在准备，请稍候...', total, completed: 0, startedAt: Date.now() };
   lastErrorMessage = '';
+  // V2.0 任务取消：每个新任务重置标志并显示「请求中止」按钮。
+  cancelRequestedByUser = false;
+  const cancelBtn = $('cancelCurrentTask');
+  if (cancelBtn) {
+    cancelBtn.hidden = false;
+    cancelBtn.disabled = false;
+    const cancelLabel = cancelBtn.querySelector('span');
+    if (cancelLabel) cancelLabel.textContent = '请求中止';
+  }
   window.clearInterval(taskTicker);
   taskTicker = window.setInterval(() => {
     if (taskState.current?.state === 'running') {
@@ -779,6 +892,9 @@ function updateTaskProgress(completed, total, detail = '') {
 }
 
 function finishTask(state, message, code) {
+  // V2.0 任务取消：无论走哪条分支，任务结束都必须收起「请求中止」按钮。
+  const cancelBtn = $('cancelCurrentTask');
+  if (cancelBtn) { cancelBtn.hidden = true; cancelBtn.disabled = false; }
   if (!taskState.current) {
     setTaskStatus(state, message);
     return;
@@ -795,6 +911,35 @@ function finishTask(state, message, code) {
   taskTicker = null;
   setTaskStatus(state, message);
   renderTaskCenter();
+}
+
+/**
+ * V2.0 任务取消：向主进程发「请求中止」信号。
+ *
+ * 措辞用「请求中止」而不是「取消」：单次 runProcess 能真 kill，但 dialog
+ * 选择框 / shell.openPath / detached cmd / 刷机全流程有的只能等当前步骤结束；
+ * 刷机中途 kill 还可能留半刷状态，所以界面明确提示「请勿断开 USB」。
+ */
+async function cancelTask() {
+  if (taskState.current?.state !== 'running') return;
+  const btn = $('cancelCurrentTask');
+  if (btn) {
+    btn.disabled = true;
+    const label = btn.querySelector('span');
+    if (label) label.textContent = '正在中止…';
+  }
+  appendLog('\n[请求] 用户请求中止当前任务…\n');
+  try {
+    const result = await window.gaoji.cancel();
+    if (result?.code === 0) {
+      cancelRequestedByUser = true;
+      appendLog(`[请求] 已通知主进程${result.stdout ? `：${result.stdout}` : ''}\n`);
+    } else {
+      appendLog(`[提示] ${result?.stderr || '当前已无可中止的任务'}\n`);
+    }
+  } catch (error) {
+    appendLog(`[提示] 中止请求发送失败：${error.message}\n`);
+  }
 }
 
 function validateActionContext(action) {
@@ -862,7 +1007,10 @@ async function refreshStatus(options = {}) {
   const refreshButton = $('refresh');
   refreshButton.classList.add('is-loading');
   try {
-    const status = await window.gaoji.getStatus();
+    // V2.0.7：把下拉框选中的设备传给主进程，采对应设备的电量/型号/root。
+    // 多设备时选中哪台就显示哪台，彻底解决"无法区分"；无选中时传空串走原逻辑。
+    const selectedSerial = $('deviceSelect')?.value || '';
+    const status = await window.gaoji.getStatus(selectedSerial);
     updateStatusUI(status);
     if (options.announce) setTaskStatus('success', '设备状态已刷新');
   } catch (error) {
@@ -1458,12 +1606,14 @@ async function runAppManagerAction(button) {
     return;
   }
   const selectedDevice = $('deviceSelect').selectedOptions[0];
-  const payload = { packageName: app.packageName, serial: selectedDevice?.value || '', transport: selectedDevice?.dataset.transport || '' };
+  const scope = currentAppScope();
+  const scopeLabel = APP_SCOPE_LABELS[scope];
+  const payload = { packageName: app.packageName, appLabel: app.label || '', scope, serial: selectedDevice?.value || '', transport: selectedDevice?.dataset.transport || '' };
   const label = button.textContent.trim();
   const confirmText = action === 'clear'
-    ? `清理“${app.label}”的全部数据后不可恢复，确认继续？`
+    ? `按【${scopeLabel}】清理“${app.label}”的全部数据后不可恢复，确认继续？`
     : action === 'uninstall'
-      ? `仅从当前用户卸载“${app.label}”，确认继续？`
+      ? `按【${scopeLabel}】卸载“${app.label}”，确认继续？`
       : '';
   if (confirmText && !(await askRiskConfirmation({ message: confirmText, action: label, target: app.packageName }))) return;
   if (DANGEROUS_ACTIONS.has(actionId)) payload.riskConfirmed = true;
@@ -1520,12 +1670,15 @@ async function runAppBatchAction(button) {
   }
   const selectedDevice = $('deviceSelect').selectedOptions[0];
   const packageNames = apps.map((app) => app.packageName);
-  const payload = { packageNames, serial: selectedDevice?.value || '', transport: selectedDevice?.dataset.transport || '' };
+  const appLabels = Object.fromEntries(apps.map((item) => [item.packageName, item.label || '']));
+  const scope = currentAppScope();
+  const scopeLabel = APP_SCOPE_LABELS[scope];
+  const payload = { packageNames, appLabels, scope, serial: selectedDevice?.value || '', transport: selectedDevice?.dataset.transport || '' };
   const names = apps.slice(0, 5).map((app) => app.label).join('、');
   const target = `${apps.length} 个应用：${names}${apps.length > 5 ? ` 等 ${apps.length} 个` : ''}`;
   if (config.dangerous) {
-    const verb = action === 'uninstall' ? '仅从当前用户卸载' : '冻结';
-    const message = `${verb}选中的 ${apps.length} 个应用，操作设备为 ${selectedDevice?.value || '当前设备'}，确认继续？`;
+    const verb = action === 'uninstall' ? '卸载' : '冻结';
+    const message = `按【${scopeLabel}】${verb}选中的 ${apps.length} 个应用，操作设备为 ${selectedDevice?.value || '当前设备'}，确认继续？`;
     if (!(await askRiskConfirmation({ message, action: config.label, target }))) return;
   }
   if (DANGEROUS_ACTIONS.has(config.actionId)) payload.riskConfirmed = true;
@@ -1561,6 +1714,10 @@ async function runAppBatchAction(button) {
   }
 }
 
+// V2.0 W5：画质档由无线工作台面板统一下发，一键/重连不弹表单也能生效。
+// 默认 '5g' 会让后端保持旧版字面量参数（8M/1280/30），零回归。
+const WIRELESS_QUALITY_ACTIONS = new Set(['wireless-onekey', 'wireless-mirror', 'wireless-adb', 'wireless-reconnect']);
+
 async function runAction(button) {
   const action = button.dataset.action;
   if (taskState.current?.state === 'running') {
@@ -1574,6 +1731,11 @@ async function runAction(button) {
   // 此时已完成日志提示，直接中止本次执行而不是带着旧值往下走。
   if (formPayload === false) return;
   const payload = { ...formPayload };
+  // V2.0 W5：画质档来自面板下拉，不塞进 ACTION_FORMS，避免改动 wireless-mirror 表单锚点。
+  if (WIRELESS_QUALITY_ACTIONS.has(action)) {
+    const qualitySelect = $('wirelessQuality');
+    if (qualitySelect) payload.quality = qualitySelect.value;
+  }
   if (button.dataset.part) payload.part = button.dataset.part;
   // 按钮上的 data-partition 只是给参数弹窗一个默认值（见 ACTION_FORMS 的字段初值）。
   // 弹窗关闭后用户可能改过分区与槽位，因此这里只在弹窗没产出 partition 时才回填，
@@ -1613,6 +1775,18 @@ async function runAction(button) {
 
   try {
     const result = await window.gaoji.run(action, payload);
+    // V2.0 任务取消：后端确认「已中止」后，不能被下面的成功/失败分支
+    // 覆盖成普通完成。统一给「已中止」状态，并明确提示可能只做了一半。
+    if (cancelRequestedByUser || result.cancelled) {
+      lastErrorMessage = result.stderr || `${label}已被用户中止`;
+      appendLog(`[已中止] ${label}：可能只完成了一部分。\n`);
+      if (result.stderr) appendLog(result.stderr.endsWith('\n') ? result.stderr : `${result.stderr}\n`);
+      finishTask('warning', `${label}已中止（可能未完成全部步骤）`, 9009);
+      if (showsInstallProgress && !installProgressView.finalized) finishInstallProgress(false, '任务已由用户中止');
+      cancelRequestedByUser = false;
+      await refreshStatus();
+      return;
+    }
     if (result.navigate) switchPage(result.navigate);
     if (result.firmwarePath && $('firmwareSelection')) {
       const selection = $('firmwareSelection');
@@ -1625,44 +1799,427 @@ async function runAction(button) {
     appendLog(`[完成] 退出码：${result.code}\n`);
     if (result.code === 0) {
       finishTask('success', `${label}已完成`, result.code);
-      if (showsInstallProgress) finishInstallProgress(true);
+      if (showsInstallProgress && !installProgressView.finalized) finishInstallProgress(true);
+      // V2.0 W1：任何返回档案列表的无线动作都顺手刷新档案卡片。
+      if (Array.isArray(result.data?.profiles)) renderWirelessProfiles(result.data.profiles);
     } else {
       lastErrorMessage = result.stderr || result.stdout || `${label}未完成`;
       finishTask(result.code === 409 ? 'warning' : 'error', `${label}未完成，请查看日志`, result.code);
-      if (showsInstallProgress) finishInstallProgress(false, result.stderr || result.stdout);
+      if (showsInstallProgress && !installProgressView.finalized) finishInstallProgress(false, result.stderr || result.stdout);
     }
     await refreshStatus();
   } catch (error) {
     lastErrorMessage = error.message;
     appendLog(`[失败] ${error.message}\n`);
     finishTask('error', `${label}执行失败`);
-    if (showsInstallProgress) finishInstallProgress(false, error.message);
+    if (showsInstallProgress && !installProgressView.finalized) finishInstallProgress(false, error.message);
   } finally {
     button.disabled = false;
     updateRebootAvailability();
   }
 }
 
+/**
+ * V2.0 W1：把本地无线档案渲染成卡片。
+ * ★ 全部用 DOM API + textContent，绝不拼 innerHTML —— 设备序列号可能带特殊字符，
+ *   拼接 HTML 会变成 XSS 入口。删除按钮只把序列号放进 dataset，不进 HTML 文本。
+ */
+function renderWirelessProfiles(profiles) {
+  const box = $('wirelessProfileList');
+  if (!box) return;
+  box.replaceChildren();
+  const items = Array.isArray(profiles) ? profiles : [];
+  if (!items.length) {
+    const empty = document.createElement('span');
+    empty.className = 'wireless-profile-empty';
+    empty.textContent = '本机还没有无线连接档案，成功连一次后会自动记住。';
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'wireless-profile-row';
+    const text = document.createElement('span');
+    text.textContent = `${item.serial} · ${item.summary || `${item.host}:${item.port}`}`;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'wireless-profile-forget';
+    del.dataset.wirelessForget = item.serial;
+    del.textContent = '删除';
+    row.append(text, del);
+    box.appendChild(row);
+  }
+}
+
+/** 启动时静默拉一次档案；窗口未就绪或 IPC 未通时静默失败，不打扰用户。 */
+async function loadWirelessProfiles() {
+  try {
+    const result = await window.gaoji.run('wireless-profiles', {});
+    renderWirelessProfiles(result?.data?.profiles);
+  } catch (_) { /* 启动早期 IPC 未就绪，忽略 */ }
+}
+
+/** W1：删除一条档案后立刻重列。 */
+async function forgetWirelessProfile(serial) {
+  if (!serial) return;
+  try {
+    const result = await window.gaoji.run('wireless-profile-forget', { profileSerial: serial });
+    appendLog(`${result.stdout || result.stderr || ''}\n`);
+    await loadWirelessProfiles();
+  } catch (error) {
+    appendLog(`[失败] 删除无线档案：${error.message}\n`);
+  }
+}
+
+/* V2.0 beta 安装包库 —— renderer.js 插入片段。
+ * 全部用 DOM API + textContent，绝不拼 innerHTML（XSS 红线，与无线档案一致）。
+ * 按钮用纯 id 绑定，不使用 data-action，避免被 audit-actions.js 判未登记。
+ */
+const apkLibraryState = { entries: [], dirs: [], selected: new Set() };
+
+function selectedApkLibraryFiles() {
+  return [...apkLibraryState.selected];
+}
+
+function renderApkLibrary() {
+  const list = $('apkLibraryList');
+  const msg = $('apkLibraryMessage');
+  const installBtn = $('installApkLibrary');
+  if (!list) return;
+  list.replaceChildren();
+
+  const entries = apkLibraryState.entries;
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'apk-library-empty';
+    empty.textContent = '没有找到安装包，或尚未扫描。';
+    list.appendChild(empty);
+    installBtn.disabled = true;
+    return;
+  }
+
+  let upgradable = 0;
+  let same = 0;
+  let downgrade = 0;
+  let notInstalled = 0;
+  let unknown = 0;
+  for (const entry of entries) {
+    if (entry.status === 'upgradable') upgradable += 1;
+    else if (entry.status === 'same') same += 1;
+    else if (entry.status === 'downgrade') downgrade += 1;
+    else if (entry.status === 'not-installed') notInstalled += 1;
+    else unknown += 1;
+  }
+  msg.textContent = `共 ${entries.length} 个 · 可升级 ${upgradable} / 同版本 ${same} / 会降级 ${downgrade} / 未安装 ${notInstalled} / 版本未知 ${unknown}`;
+
+  for (const entry of entries) {
+    const row = document.createElement('div');
+    row.className = 'apk-library-row';
+    row.dataset.apkStatus = entry.status || 'unknown';
+
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.dataset.apkSelect = entry.file;
+    check.checked = apkLibraryState.selected.has(entry.file);
+
+    const body = document.createElement('div');
+    body.className = 'apk-library-row-body';
+    const name = document.createElement('strong');
+    name.textContent = entry.name;
+    const detail = document.createElement('small');
+    const ver = entry.versionName || (entry.versionCode ? `code ${entry.versionCode}` : '版本未知');
+    const size = `${(entry.size / 1024 / 1024).toFixed(1)} MB`;
+    detail.textContent = `${entry.packageName || '包名未知'} · ${ver} · ${size}`;
+    body.append(name, detail);
+
+    const badge = document.createElement('span');
+    badge.className = 'apk-library-badge';
+    badge.textContent = entry.label || '版本未知';
+
+    row.append(check, body, badge);
+    list.appendChild(row);
+  }
+  installBtn.disabled = apkLibraryState.selected.size === 0;
+}
+
+async function scanApkLibrary() {
+  const btn = $('scanApkLibrary');
+  if (!btn) return;
+  btn.disabled = true;
+  $('apkLibraryMessage').textContent = '正在扫描本地安装包...';
+  try {
+    const payload = { recursive: $('apkLibraryRecursive')?.checked === true };
+    if (apkLibraryState.dirs.length) payload.dirs = apkLibraryState.dirs;
+    const result = await window.gaoji.run('apk-library-scan', payload);
+    apkLibraryState.entries = Array.isArray(result?.data?.entries) ? result.data.entries : [];
+    apkLibraryState.selected.clear();
+    if (result?.data?.dirs?.length) {
+      apkLibraryState.dirs = result.data.dirs;
+      $('apkLibraryDirs').textContent = `扫描目录：${result.data.dirs.join('、')}`;
+    }
+    if (result?.stdout) appendLog(`${result.stdout}\n`);
+    if (result?.stderr) appendLog(`${result.stderr}\n`);
+    renderApkLibrary();
+  } catch (error) {
+    appendLog(`[失败] 扫描安装包库：${error.message}\n`);
+    $('apkLibraryMessage').textContent = '扫描失败，请查看运行日志。';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function addApkLibraryDir() {
+  try {
+    const result = await window.gaoji.run('apk-library-add-dir', {});
+    const dir = result?.data?.dir || '';
+    if (!dir) return;
+    if (!apkLibraryState.dirs.includes(dir)) apkLibraryState.dirs.push(dir);
+    $('apkLibraryDirs').textContent = `扫描目录：${apkLibraryState.dirs.join('、')}`;
+    appendLog(`${result.stdout || ''}\n`);
+  } catch (error) {
+    appendLog(`[失败] 添加目录：${error.message}\n`);
+  }
+}
+
+async function installSelectedApkLibrary() {
+  const files = selectedApkLibraryFiles();
+  if (!files.length) return;
+  const downgrades = apkLibraryState.entries.filter(
+    (entry) => files.includes(entry.file) && entry.status === 'downgrade'
+  );
+  if (downgrades.length && !await askRiskConfirmation({
+    message: `其中 ${downgrades.length} 个安装包比手机上的版本更旧，降级安装需要 adb install -d 且签名一致，可能失败或造成数据不兼容。确认继续？`,
+    action: '安装包库安装',
+    target: `${files.length} 个安装包`
+  })) return;
+  const btn = $('installApkLibrary');
+  btn.disabled = true;
+  // V2.0.5：安装包库此前完全绕过 runAction，全程没有任何进度提示，
+  // 用户点完「安装选中」只能干等。现在和批量安装共用同一个进度弹窗。
+  showInstallProgress('安装包库安装');
+  try {
+    // V2.0.8 多设备修复：安装包库绕过 runAction，需手动补上选中设备 serial，
+    // 否则主进程 adbFor(payload,...) 拿不到目标设备，两台时仍报 more than one。
+    const selectedDevice = $('deviceSelect')?.selectedOptions?.[0];
+    const result = await window.gaoji.run('apk-library-install', {
+      files, riskConfirmed: true,
+      serial: selectedDevice?.value || '',
+      transport: selectedDevice?.dataset?.transport || ''
+    });
+    if (result?.stdout) appendLog(`${result.stdout}\n`);
+    if (result?.stderr) appendLog(`${result.stderr}\n`);
+    appendLog(`[完成] 安装包库安装，退出码：${result?.code}\n`);
+    if (!installProgressView.finalized) {
+      if (result?.code === 0) finishInstallProgress(true);
+      else finishInstallProgress(false, result?.stderr || result?.stdout || '安装未完成，请查看运行日志。');
+    }
+    await scanApkLibrary();
+  } catch (error) {
+    appendLog(`[失败] 安装包库安装：${error.message}\n`);
+    if (!installProgressView.finalized) finishInstallProgress(false, error.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openApkLibrary() {
+  const dialog = $('apkLibraryDialog');
+  if (!dialog.open) dialog.showModal();
+  if (!apkLibraryState.entries.length) scanApkLibrary();
+}
+
+/** 进度条：不确定态（来回滑动）与确定态（按 已装/总数 走）的切换。 */
+function setInstallProgressRatio(ratio, forceReset) {
+  const track = $('installProgressTrack');
+  const bar = track ? track.querySelector('span') : null;
+  if (!track || !bar) return;
+  const wanted = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100));
+  // V2.0.11 只增不减闸门：主进程的 start/item 事件在数据准备好之前会迟到好几秒
+  // （读包名 + 拍 11 个分身快照），它们里面写的 0% 不能把已经爬到二十几%的进度弹回去。
+  // 只有 showInstallProgress()（新任务真正开始）传 forceReset=true 才允许重置到 0。
+  const api = window.INSTALL_PROGRESS;
+  const exact = api && typeof api.applyProgressGate === 'function'
+    ? api.applyProgressGate(installPercentValue, wanted, forceReset === true)
+    : (forceReset === true ? wanted : Math.max(installPercentValue, wanted));
+  // V2.0.10：内部值保留两位小数，显示取整 —— 慢速蠕升不会被取整吃掉。
+  installPercentValue = exact;
+  const percent = Math.round(exact);
+  track.dataset.mode = 'determinate';
+  // 宽度用小数，视觉上更平滑；数字用整数，避免用户看到 72.04% 这种奇怪读数。
+  bar.style.width = `${exact.toFixed(2)}%`;
+  // V2.0.9：数字百分比同步显示，用户一眼看到装到几成。
+  const label = $('installProgressPercent');
+  if (label) label.textContent = `${percent}%`;
+  // 无障碍：确定态进度条要给出 0~100 的值，读屏才知道装到哪了。
+  track.setAttribute('aria-valuemin', '0');
+  track.setAttribute('aria-valuemax', '100');
+  track.setAttribute('aria-valuenow', String(percent));
+  // 进度条本身也播报百分比，读屏用户不用去看旁边的数字。
+  track.setAttribute('aria-valuetext', `${percent}%`);
+}
+
+/** 当前进度值（含小数，补间以它为起点；不用 aria-valuenow，那是取整后的）。 */
+function currentInstallPercent() {
+  if (Number.isFinite(installPercentValue)) return installPercentValue;
+  const track = $('installProgressTrack');
+  const value = Number(track && track.getAttribute('aria-valuenow'));
+  return Number.isFinite(value) ? value : 0;
+}
+
+/**
+ * V2.0.9 停止百分比补间。
+ * 阶段事件之间的空档由补间撑着，结束时必须停掉，否则定时器会一直跑。
+ */
+function stopInstallPercentTicker() {
+  if (installPercentTicker) {
+    window.clearInterval(installPercentTicker);
+    installPercentTicker = null;
+  }
+}
+
+/**
+ * V2.0.10 启动百分比补间：一路向上爬，**任何时刻都不静止**。
+ *
+ * 为什么需要：adb install 不输出进度，主进程只能在「准备 / 传输 / 安装 / 分身同步」
+ * 这几个真实节点打锚点。两个锚点之间可能长达十几秒（甚至一分钟以上），
+ * 如果数字不动，用户会以为卡死。
+ *
+ * V2.0.9 的教训（用户实测反馈「卡在 72% 不动」）：补间爬到阶段上限就 hard stop。
+ * transfer 上限 72%，于是大包传输期间数字冻结在 72%。V2.0.10 改为：
+ *   - 到阶段上限后继续以约 1% / 4 秒蠕升（纯函数负责）；
+ *   - transfer 阶段蠕升天花板直接给 99，最长的一段永远不会先停；
+ *   - 界面侧保留小数（installPercentValue），慢速蠕升不会被整数取整吃掉。
+ */
+function startInstallPercentTicker(stage) {
+  stopInstallPercentTicker();
+  installPercentStage = stage;
+  const api = window.INSTALL_PROGRESS;
+  if (!api || typeof api.stepTowardStageCap !== 'function') return;
+  installPercentTicker = window.setInterval(() => {
+    const dialog = $('installProgressDialog');
+    if (!dialog || !dialog.open || dialog.dataset.state !== 'installing') {
+      stopInstallPercentTicker();
+      return;
+    }
+    const next = api.stepTowardStageCap(currentInstallPercent(), installPercentStage, 120);
+    setInstallProgressRatio(next / 100);
+  }, 120);
+}
+
+/**
+ * V2.0.5 安装进度事件。
+ *
+ * 此前批量安装只往底部日志写「第几个/共几个」，而应用管理页看不到日志面板，
+ * 用户点完「批量安装」后弹窗一直停在按钮文案上，既不知道正在装哪个包，
+ * 也不知道最后成了几个。这里把主进程的结构化事件渲染成：
+ *   标题「正在安装 3/12」+ 正文当前文件名 + 进度条 + 结束时成败汇总。
+ */
+function handleInstallProgress(event) {
+  const dialog = $('installProgressDialog');
+  if (!dialog || !event) return;
+  const total = Number(event.total) || 0;
+  const index = Number(event.index) || 0;
+  if (event.phase === 'start') {
+    installProgressView = { total, index: 0, title: event.title || '安装', finalized: false };
+    dialog.dataset.state = 'installing';
+    $('installProgressTitle').textContent = total > 1 ? `正在安装 0/${total}` : '正在安装';
+    $('installProgressMessage').textContent = `${event.title || '安装'}：正在准备...`;
+    $('installProgressIcon').innerHTML = '<i class="ph ph-download-simple" aria-hidden="true"></i>';
+    $('closeInstallProgress').hidden = true;
+    $('installProgressTrack').hidden = false;
+    // V2.0.11：迟到的 start 事件不再重置进度 —— showInstallProgress 已经从 0 起爬了，
+    // 这里再写 0 会把已经爬起来的进度弹回去（用户看到「到二十几% 又归零」）。
+    // 闸门默认只增不减，目标 0 会被自动挡住，所以这里连 set 都不需要调用。
+    if (!dialog.open) dialog.showModal();
+    return;
+  }
+  if (total) installProgressView.total = total;
+  if (index) installProgressView.index = index;
+  if (event.phase === 'item') {
+    $('installProgressTitle').textContent = total > 1 ? `正在安装 ${index}/${total}` : '正在安装';
+    $('installProgressMessage').textContent = event.name || '正在校验安装包...';
+    // 新一个包开始：进度归零重新爬（多包时每个包都要能看到自己的进度）。
+    setInstallProgressRatio(total ? (index - 1) / total : 0);
+    startInstallPercentTicker('prepare');
+    return;
+  }
+  // V2.0.9：主进程上报的真实安装阶段，切换补间区间并把百分比推到该阶段起点。
+  if (event.phase === 'stage') {
+    const api = window.INSTALL_PROGRESS;
+    if (!api) return;
+    const stage = event.stage || 'prepare';
+    const label = api.stageLabel(stage);
+    if (label) $('installProgressMessage').textContent = event.name ? `${event.name}　${label}` : label;
+    if (stage === 'clone') {
+      // 分身同步只发生在"主空间已装好"之后，进度语义是确定的百分比区间。
+      setInstallProgressRatio(api.stagePercent(stage, 0) / 100);
+    }
+    startInstallPercentTicker(stage);
+    return;
+  }
+  if (event.phase === 'item-done') {
+    stopInstallPercentTicker();
+    setInstallProgressRatio(total ? index / total : 1);
+    return;
+  }
+  if (event.phase === 'done') {
+    installProgressView.finalized = true;
+    stopInstallPercentTicker();
+    setInstallProgressRatio(1);
+    const label = event.title || installProgressView.title || '安装';
+    const failures = Array.isArray(event.failures) ? event.failures.filter(Boolean) : [];
+    const failed = Number(event.failed) || failures.length;
+    const success = Number(event.success) || 0;
+    if (failed === 0) {
+      finishInstallProgress(
+        true,
+        total > 1 ? `${label}完成：共 ${total} 个，全部安装成功。` : '',
+        total > 1 ? `${label}完成` : ''
+      );
+    } else {
+      const list = failures.length ? `：${failures.join('、')}` : '';
+      finishInstallProgress(
+        false,
+        `成功 ${success} 个，失败 ${failed} 个${list}。详情见运行日志。`,
+        total > 1 ? '安装完成（有失败）' : ''
+      );
+    }
+  }
+}
+
 function showInstallProgress(label) {
   window.clearTimeout(installProgressTimer);
   installProgressTimer = null;
+  installProgressView = { total: 0, index: 0, title: label, finalized: false };
   const dialog = $('installProgressDialog');
   dialog.dataset.state = 'installing';
   $('installProgressTitle').textContent = '正在安装';
   $('installProgressMessage').textContent = `${label}，请保持设备连接...`;
   $('installProgressIcon').innerHTML = '<i class="ph ph-download-simple" aria-hidden="true"></i>';
   $('installProgressTrack').hidden = false;
+  // V2.0.9：不再用不确定态的来回滑动条 —— 直接把确定态进度条摆出来从 0% 开始爬，
+  // 用户一打开弹窗就知道「在按百分比推进」，而不是一个永远在转的假动画。
+  // V2.0.11：这是唯一允许把进度强制归零的地方（新任务真正开始）。
+  // 迟到的 start/item 事件走 setInstallProgressRatio(...) 不带 forceReset，会被闸门挡住，
+  // 不会再把已经爬起来的进度弹回 0。
+  installPercentValue = 0;
+  setInstallProgressRatio(0, true);
+  startInstallPercentTicker('prepare');
   $('closeInstallProgress').hidden = true;
   if (!dialog.open) dialog.showModal();
 }
 
-function finishInstallProgress(success, detail = '') {
+function finishInstallProgress(success, detail = '', title = '') {
+  stopInstallPercentTicker();
   const dialog = $('installProgressDialog');
   dialog.dataset.state = success ? 'success' : 'error';
   $('installProgressIcon').innerHTML = `<i class="ph ${success ? 'ph-check' : 'ph-warning'}" aria-hidden="true"></i>`;
-  $('installProgressTitle').textContent = success ? '成功安装' : '安装失败';
-  $('installProgressMessage').textContent = success ? '应用已成功安装，3 秒后自动关闭。' : (detail || '安装未完成，请查看运行日志。');
-  $('installProgressTrack').hidden = true;
+  $('installProgressTitle').textContent = title || (success ? '成功安装' : '安装失败');
+  $('installProgressMessage').textContent = success
+    ? (detail || '应用已成功安装，3 秒后自动关闭。')
+    : (detail || '安装未完成，请查看运行日志。');
+  // 失败时保留进度条与百分比，用户能看到「停在几成失败的」，比直接隐藏更有信息量。
+  $('installProgressTrack').hidden = success;
   $('closeInstallProgress').hidden = success;
   if (success) {
     installProgressTimer = window.setTimeout(() => {
@@ -2082,6 +2639,12 @@ document.addEventListener('click', (event) => {
     renderAppManager();
     return;
   }
+  // V2.0 W1：档案删除按钮不带 data-action，避免被上面的应用管理分支吞掉。
+  const forgetButton = event.target.closest('[data-wireless-forget]');
+  if (forgetButton) {
+    forgetWirelessProfile(forgetButton.dataset.wirelessForget);
+    return;
+  }
   const button = event.target.closest('[data-action]');
   if (button) runAction(button);
 });
@@ -2095,6 +2658,7 @@ $('clearLog').addEventListener('click', () => {
 $('logSearch').addEventListener('input', renderLog);
 $('copyLog').addEventListener('click', copyLogToClipboard);
 $('exportLog').addEventListener('click', exportCurrentLog);
+$('cancelCurrentTask').addEventListener('click', cancelTask);
 $('copyTaskError').addEventListener('click', async () => {
   await window.gaoji.copyLog(lastErrorMessage);
   setTaskStatus('success', '错误信息已复制');
@@ -2117,6 +2681,12 @@ $('riskConfirmDialog').addEventListener('cancel', (event) => {
 });
 
 $('refresh').addEventListener('click', () => refreshStatus({ announce: true }));
+$('deviceSelect').addEventListener('change', () => {
+  // V2.0.7：切换设备后立即重采状态，让电量/型号/root 切到新选中的设备。
+  // 不再先用旧快照更新身份条——那会在重采前短暂显示"A 的型号 + B 的序列号"错配；
+  // refreshStatus() 完成后 updateStatusUI 会一次性把整块状态刷成新设备的数据。
+  refreshStatus();
+});
 $('connectionRefresh').addEventListener('click', () => refreshStatus({ announce: true }));
 $('fastbootRefresh').addEventListener('click', () => refreshStatus({ announce: true }));
 $('themeToggle').addEventListener('click', () => {
@@ -2124,6 +2694,19 @@ $('themeToggle').addEventListener('click', () => {
 });
 $('closeFirmwareLibrary').addEventListener('click', () => $('firmwareLibrary').close());
 $('closeAppManager').addEventListener('click', () => $('appManagerDialog').close());
+// V2.0 beta 安装包库：全部用 id 绑定，不带 data-action，避免被动作登记审计误判。
+$('openApkLibrary')?.addEventListener('click', openApkLibrary);
+$('closeApkLibrary')?.addEventListener('click', () => $('apkLibraryDialog').close());
+$('scanApkLibrary')?.addEventListener('click', scanApkLibrary);
+$('addApkLibraryDir')?.addEventListener('click', addApkLibraryDir);
+$('installApkLibrary')?.addEventListener('click', installSelectedApkLibrary);
+$('apkLibraryList')?.addEventListener('change', (event) => {
+  const box = event.target.closest('[data-apk-select]');
+  if (!box) return;
+  if (box.checked) apkLibraryState.selected.add(box.dataset.apkSelect);
+  else apkLibraryState.selected.delete(box.dataset.apkSelect);
+  renderApkLibrary();
+});
 $('refreshAppManager').addEventListener('click', () => appManagerState.view === 'storage' ? loadStorageSummary() : loadAppManager());
 $('appManagerList').addEventListener('scroll', (event) => {
   appManagerState.listScrollTop = event.currentTarget.scrollTop;
@@ -2135,6 +2718,9 @@ $('appManagerSearch').addEventListener('input', (event) => {
 $('appManagerSort').addEventListener('change', (event) => {
   appManagerState.sort = event.target.value;
   renderAppManager();
+});
+$('appManagerScope').addEventListener('change', () => {
+  $('appManagerMessage').textContent = `写操作作用范围已切换为：${APP_SCOPE_LABELS[currentAppScope()]}。`;
 });
 $('storageFileSort').addEventListener('change', (event) => {
   appManagerState.storageFileSort = event.target.value;
@@ -2167,5 +2753,6 @@ initializeTheme();
 initializeFeaturePages();
 appendLog('ADB搞机助手已启动。所有操作都会调用内置 adb/fastboot，并保留真实日志。\n');
 refreshStatus();
+loadWirelessProfiles();
 refreshTimer = window.setInterval(refreshStatus, 7000);
-window.addEventListener('beforeunload', () => window.clearInterval(refreshTimer));
+window.addEventListener('beforeunload', () => window.clearInterval(refreshTimer)

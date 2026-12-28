@@ -1,3 +1,4 @@
+);
 /**
  * Android boot 镜像的解析与重打包（header v0-v4）。
  *
@@ -243,4 +244,4 @@ function repackPreservingAvb(original, parsed, newRamdisk) {
 
   return { buffer: out, report, moved };
 }
-module.exports = { parse, repack, repackPreservingAvb, parseAvbFooter, detectRamdiskCompression, BootImageError, V4_ALIGN, MAGIC, AVB_FOOTER_SIZE };
+module.exports = { parse, repack, repackPreservingAvb, parseAvbFooter, detectRamdiskCompression, BootImageError, V4_ALIGN, MAGIC, AVB_FOOTER_SIZE

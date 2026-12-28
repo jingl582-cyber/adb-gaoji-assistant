@@ -1,4 +1,4 @@
-/**
+ };/**
  * Tea 模板自动匹配。
  *
  * 背景：用户不知道自己的手机该用哪个模板。原来靠 dialog.showMessageBox
@@ -117,6 +117,12 @@ function matchTeaTemplate(manifest, status = {}) {
  * 挑法：明确标了 tea_core_donor 的优先，其次实机验证过的，
  * 再次 notes 里提到 tea.product 的；reference_only 一律排除。
  *
+ * V9.9.0 追加硬护栏：归档复核判为「国网共存闪退 / 已回退」的模板会带
+ * `avoid_as_donor: true`（例如 XT2241 安卓14「10 分身」那张，它确实实机开过
+ * 10 个微信，但它是第 1 代核心）。这类模板**绝不能**因为 real_device_verified
+ * 拿到加分就被当成供体输出——否则自动制作会重新搬回一个已经证伪的核心。
+ * 同理 `guowang_status === 'flash_crash'` 也视为禁止。
+ *
  * @param {object} manifest 模板清单
  * @param {string} library  模板库根目录
  * @param {(p: string) => boolean} [exists] 文件存在性判断，便于测试注入
@@ -126,7 +132,8 @@ function pickTeaDonor(manifest, library, exists) {
   const nodePath = require('node:path');
   const has = typeof exists === 'function' ? exists : () => true;
   const templates = (manifest.templates || [])
-    .filter((t) => Array.isArray(t.files) && t.files.length && !t.reference_only);
+    .filter((t) => Array.isArray(t.files) && t.files.length && !t.reference_only)
+    .filter((t) => !t.avoid_as_donor && t.guowang_status !== 'flash_crash');
 
   const ranked = templates
     .map((template) => {
@@ -166,4 +173,4 @@ function pickTeaSlotFile(template, status = {}) {
   return { relative: files[Math.min(index, files.length - 1)], slot: index === 1 ? 'B' : 'A' };
 }
 
-module.exports = { androidMajor, deviceIdentity, matchTeaTemplate, pickTeaSlotFile, pickTeaDonor };
+module.exports = { androidMajor, deviceIdentity, matchTeaTemplate, pickTeaSlotFile, pickTeaDonor 

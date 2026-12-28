@@ -1,3 +1,4 @@
+};
 const fs = require('fs');
 const path = require('path');
 
@@ -116,12 +117,16 @@ function createAppPackageQuery({ adb, getResourceRoot, sendLog = () => undefined
   const fail = (stderr, code = 1) => ({ code, stdout: '', stderr: String(stderr || '应用列表读取失败。') });
 
   async function install(serial, apk) {
-    let result = await adb(deviceArgs(serial, ['install', '-r', apk]), { timeoutMs: 60000, log: sendLog });
+    // ★ 必须带 --user 0：这是 V1.2.1 修过的坑。
+    // 不带 --user 时 `adb install` 会铺满多分身机型的所有用户空间，
+    // 装一个查询组件会在桌面上多出 10 个分身图标。
+    // helper 自己也必须守这条规矩，卸载/重装同样限定主空间。
+    let result = await adb(deviceArgs(serial, ['install', '-r', '--user', '0', apk]), { timeoutMs: 60000, log: sendLog });
     const output = `${result.stdout || ''}\n${result.stderr || ''}`;
     if (result.code !== 0 && /INSTALL_FAILED_UPDATE_INCOMPATIBLE/.test(output)) {
-      const removed = await adb(deviceArgs(serial, ['uninstall', HELPER_PACKAGE]), { timeoutMs: 30000, log: sendLog });
+      const removed = await adb(deviceArgs(serial, ['uninstall', '--user', '0', HELPER_PACKAGE]), { timeoutMs: 30000, log: sendLog });
       if (removed.code !== 0) return removed;
-      result = await adb(deviceArgs(serial, ['install', apk]), { timeoutMs: 60000, log: sendLog });
+      result = await adb(deviceArgs(serial, ['install', '--user', '0', apk]), { timeoutMs: 60000, log: sendLog });
     }
     return result;
   }
@@ -194,4 +199,4 @@ function createAppPackageQuery({ adb, getResourceRoot, sendLog = () => undefined
   return { run, storage };
 }
 
-module.exports = { HELPER_PACKAGE, HELPER_VERSION, parsePackageRows, parseDiskStats, parseStorageFileRows, createAppPackageQuery };
+module.exports = { HELPER_PACKAGE, HELPER_VERSION, parsePackageRows, parseDiskStats, parseStorageFileRows, createAppPackageQuery 

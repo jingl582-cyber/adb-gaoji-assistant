@@ -1,3 +1,4 @@
+);
 /**
  * CPIO (newc) 归档的解析与生成。
  *
@@ -100,4 +101,4 @@ function build(entries) {
   return Buffer.concat([body, tail]);
 }
 
-module.exports = { parse, build, encodeEntry, align4, normalizeName, MAGIC_NEWC, TRAILER };
+module.exports = { parse, build, encodeEntry, align4, normalizeName, MAGIC_NEWC, TRAILER

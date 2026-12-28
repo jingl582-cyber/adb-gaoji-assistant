@@ -1,3 +1,4 @@
+);
 /**
  * LZ4 解压（含 Android boot 用的 legacy 帧格式）。
  *
@@ -237,4 +238,4 @@ function compress(data, blockSize = BLOCK_SIZE) {
   return Buffer.concat(parts);
 }
 
-module.exports = { decompress, decompressBlock, compress, compressBlock, isLegacyLz4, LEGACY_MAGIC, BLOCK_SIZE };
+module.exports = { decompress, decompressBlock, compress, compressBlock, isLegacyLz4, LEGACY_MAGIC, BLOCK_SIZE 

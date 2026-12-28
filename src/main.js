@@ -1,3 +1,4 @@
+};
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -9,11 +10,14 @@ const { DANGEROUS_ACTIONS: DANGEROUS_ACTION_LIST } = require('./actions.registry
 const slotResolver = require('./slot_resolver');
 const teaMatcher = require('./tea_matcher');
 const teaBuilder = require('./tea_builder');
+const teaRecipeLedger = require('./tea_recipe_ledger');
 const bootImage = require('./boot_image');
 const { resolveFlashTarget } = slotResolver;
 const flashRunner = require('./flash_runner');
 const { findFirmwareXml, parseFirmwareXml, firmwareReport } = require('./firmware_parser');
-const { lines, parseAdbDevices, parseFastbootDevices } = require('./adb_parser');
+const { lines, parseAdbDevices, parseFastbootDevices, detectFastbootDriverIssue } = require('./adb_parser');
+const { prepareLocalPathArgs } = require('./adb_path');
+const { pickStatusTargetSerial } = require('./device_status_target');
 
 // This managed Windows environment crashes Electron's GPU sandbox before the renderer opens.
 app.commandLine.appendSwitch('no-sandbox');
@@ -21,9 +25,27 @@ app.disableHardwareAcceleration();
 
 let mainWindow;
 const APP_VERSION = `V${app.getVersion()}`;
+// V2.0 W1：无线设备档案只存本机用户数据目录的 JSON，绝不联网、绝不上传。
+// 注入 action_handlers 的是 read/write 两个函数，测试里不注入即退化为纯内存。
+const wirelessProfilePath = () => path.join(app.getPath('userData'), 'wireless-profiles.json');
+const wirelessProfileStore = {
+  read: () => {
+    try { return fs.readFileSync(wirelessProfilePath(), 'utf8'); } catch (_) { return ''; }
+  },
+  write: (text) => {
+    const target = wirelessProfilePath();
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, text, 'utf8');
+  }
+};
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 let selectedFirmware = null;
 let activeActionTask = null;
+// V2.0 任务取消：cancelRequested 是「用户已请求中止」的粘性标志，它会让
+// 后续每一次 runProcess 直接返回而不 spawn，循环类动作因此在下一轮自然停下；
+// activeChild 指向当前正在跑的子进程，供取消时 kill。
+let cancelRequested = false;
+let activeChild = null;
 const DANGEROUS_ACTIONS = new Set(DANGEROUS_ACTION_LIST);
 
 function getResourceRoot() {
@@ -81,8 +103,15 @@ function safeCommandArgs(args) {
 
 function runProcess(file, args = [], options = {}) {
   return new Promise((resolve) => {
+    // V2.0 任务取消：一旦请求中止，就不再启动任何新命令。9009 与
+    // 「进程被信号终止」用同一退出码，绝不会把「没跑」误报成成功。
+    if (cancelRequested) {
+      resolve({ code: 9009, stdout: '', stderr: '任务已由用户中止，未执行后续命令。' });
+      return;
+    }
     const cwd = options.cwd || path.dirname(file);
     const child = spawn(file, args, { cwd, windowsHide: true });
+    activeChild = child;
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -91,6 +120,7 @@ function runProcess(file, args = [], options = {}) {
     const finish = (code) => {
       if (settled) return;
       settled = true;
+      if (activeChild === child) activeChild = null;
       if (timeout) clearTimeout(timeout);
       appendJsonLine('command-history.jsonl', {
         time: new Date().toISOString(),
@@ -138,8 +168,87 @@ function runProcess(file, args = [], options = {}) {
   });
 }
 
+/**
+ * 不需要（也不能）指定设备的 adb 全局子命令。
+ *
+ * 这些命令作用于 adb 服务端本身，而不是某一台设备：带上 `-s` 会被 adb 拒绝，
+ * 或者行为变得毫无意义（例如 `adb -s X version`、`adb -s X kill-server`）。
+ */
+const ADB_GLOBAL_COMMANDS = new Set([
+  'devices', 'version', 'kill-server', 'start-server', 'reconnect',
+  'connect', 'disconnect', 'pair', 'mdns', 'wait-for-device', 'get-state',
+  'help', 'bugreport'
+]);
+
+/**
+ * 设备列表缓存。
+ *
+ * 自动补 `-s` 需要先知道有哪几台真机，而这一步本身要跑一次 `adb devices`。
+ * 如果每条命令都重新查，一次安装会平白多出几十次进程启动；
+ * 缓存 1.5 秒既能让同一个动作里的连续命令复用结果，又不至于拿到过期状态。
+ */
+let deviceCacheAt = 0;
+let deviceCacheValue = null;
+const DEVICE_CACHE_MS = 1500;
+
+/**
+ * 找出「唯一一台真机」的序列号。
+ *
+ * 这是修复「开着模拟器时所有功能都失败」的核心：
+ * 以前 `adb install ...` 这类命令不带 `-s`，设备列表里同时有真机和模拟器时，
+ * adb 直接报 `more than one device/emulator`，所有安装、投屏、刷机动作全部失败。
+ *
+ * 判定规则：
+ *   - 先按状态过滤，只保留 `device`（已授权且在线）的行；
+ *   - 再剔除模拟器（与设备下拉列表用同一套 isEmulator 规则）；
+ *   - 恰好剩一台 → 自动补 `-s`；0 台或多台 → 返回空串，保持原样让 adb 自己报错。
+ *
+ * 刻意不处理「多台真机」：那属于用户需要自己在下拉框里选的情况，
+ * 自动挑一台反而可能把 APK 装到错误的手机上。
+ */
+async function resolveSoleDeviceSerial() {
+  const now = Date.now();
+  if (deviceCacheValue !== null && now - deviceCacheAt < DEVICE_CACHE_MS) return deviceCacheValue;
+
+  const result = await runProcess(getToolPath('adb.exe'), ['devices', '-l']);
+  // parseAdbDevices 内部已经剔除模拟器，这里**不能**再调一次 isEmulator：
+  // 第二个参数是 detail，若误传整段 stdout，真机就会被其它行里的
+  // sdk_gphone / generic_x86 指纹连带命中，结果一台真机都认不出来。
+  const ready = parseAdbDevices(result.stdout).filter((device) => device.state === 'device');
+
+  let serial = '';
+  if (ready.length === 1) serial = ready[0].serial;
+
+  deviceCacheValue = serial;
+  deviceCacheAt = Date.now();
+  return serial;
+}
+
+/**
+ * 执行 adb 命令。
+ *
+ * 对「作用在设备上」的子命令，若调用方没有显式指定 `-s`，
+ * 而当前又恰好只有一台真机在线（模拟器被排除在外），这里会自动补上 `-s`。
+ *
+ * 这样做的意义：项目里有几十处 `adb(['shell', ...])` / `adb(['install', ...])`
+ * 调用都依赖「只有一台设备」这个隐含前提，模拟器一开就全部崩掉。
+ * 在唯一的出入口补一次，比逐个改几十个调用点更安全，也不会漏。
+ */
 async function adb(args = [], options = {}) {
-  return runProcess(getToolPath('adb.exe'), args, options);
+  const list = Array.isArray(args) ? args.slice() : [];
+  const isGlobal = ADB_GLOBAL_COMMANDS.has(String(list[0] || '').toLowerCase());
+  const hasSerial = list[0] === '-s' || list[0] === '-d' || list[0] === '-e';
+
+  if (!isGlobal && !hasSerial && list.length) {
+    const serial = await resolveSoleDeviceSerial();
+    if (serial) list.unshift('-s', serial);
+  }
+
+  // 唯一出入口：把 pull/push 中「含非 ASCII 的绝对本地路径」相对化，
+  // 规避 Windows 版 adb 窄字符 argv 破坏中文路径的缺陷（详见 src/adb_path.js）。
+  // 这样 adbFor（带 -s 前缀）与下方裸 adb(['pull',...]) 等全部 12 处一次覆盖。
+  const prepared = prepareLocalPathArgs(list, options);
+  return runProcess(getToolPath('adb.exe'), prepared.args, prepared.options);
 }
 
 async function fastboot(args = [], options = {}) {
@@ -169,23 +278,50 @@ async function waitForFastbootDevice(serial, timeoutMs = 90000) {
   return false;
 }
 
-async function getAdbValue(command) {
-  const result = await adb(['shell', command]);
+/**
+ * 对指定设备执行 adb 命令（V2.0.7 多设备修复）。
+ *
+ * 背景：`adb()` 只在「恰好一台真机在线」时才自动补 `-s`；插两台以上时
+ * 裸 `adb shell ...` 会报 `more than one device/emulator`，导致总控台的
+ * 电量、型号、root、magisk 全部采集失败（界面显示 `--`/未知，无法区分设备）。
+ * 这里对设备级命令显式补 `-s <serial>`：选中哪台就采哪台，多设备互不串台。
+ * 单机时 serial 非空但 adb 同样接受 `-s`，行为与旧版一致，零回归。
+ */
+async function adbForSerial(serial, args = [], options = {}) {
+  const list = Array.isArray(args) ? args.slice() : [];
+  if (serial && list[0] !== '-s' && list[0] !== '-d' && list[0] !== '-e') {
+    list.unshift('-s', serial);
+  }
+  return adb(list, options);
+}
+
+async function getAdbValue(command, serial = '') {
+  const result = await adbForSerial(serial, ['shell', command]);
   if (result.code !== 0) return '';
   return lines(result.stdout || result.stderr)[0] || '';
 }
 
-async function getRootState() {
-  const result = await adb(['shell', 'su', '-c', shellArg('id')], { timeoutMs: 4000 });
+// 取完整多行输出。dumpsys battery 一次给出 level/status/health/temperature/voltage/
+// technology 等全部字段，比原来的 'dumpsys battery | grep level' 只取一行信息更全，
+// 单次 adb 调用开销不变。渲染层由 battery_info.js 统一解析，主进程不做业务判断。
+// V2.0.7：带 serial，避免多设备时采集失败。
+async function getAdbText(command, serial = '') {
+  const result = await adbForSerial(serial, ['shell', command]);
+  if (result.code !== 0) return '';
+  return result.stdout || result.stderr || '';
+}
+
+async function getRootState(serial = '') {
+  const result = await adbForSerial(serial, ['shell', 'su', '-c', shellArg('id')], { timeoutMs: 4000 });
   const text = `${result.stdout}${result.stderr}`.trim();
   return { ok: result.code === 0 && /uid=0/.test(text), text };
 }
 
-async function getMagiskState(adbReady) {
+async function getMagiskState(adbReady, serial = '') {
   if (!adbReady) return { state: '未知', detail: '需要进入系统并完成 USB 调试授权' };
-  const packages = await adb(['shell', 'pm', 'list', 'packages'], { timeoutMs: 8000 });
+  const packages = await adbForSerial(serial, ['shell', 'pm', 'list', 'packages'], { timeoutMs: 8000 });
   const packageHits = lines(packages.stdout).filter((line) => /magisk|topjohnwu|kitsune/i.test(line));
-  const cli = await adb(['shell', 'su', '-c', shellArg('magisk -v')], { timeoutMs: 4000 });
+  const cli = await adbForSerial(serial, ['shell', 'su', '-c', shellArg('magisk -v')], { timeoutMs: 4000 });
   const cliText = `${cli.stdout}${cli.stderr}`.trim();
   if (cli.code === 0 && cliText) {
     return { state: '已检测到', detail: `命令可用：${cliText}${packageHits.length ? `；应用：${packageHits.join(', ')}` : ''}` };
@@ -197,23 +333,123 @@ async function getMagiskState(adbReady) {
 let statusInFlight = null;
 const versionCache = { adb: '', fastboot: '' };
 
-async function getStatus() {
+/**
+ * 刷机/长动作期间暂停设备状态探测。
+ *
+ * ★ 为什么必须暂停（V2.0.4 真实故障根因）：
+ *   前端每 7 秒调一次 status:get，而 getStatus() 会 fork 一个 `fastboot devices -l`
+ *   子进程。fastboot.exe 打开的是 WinUSB 独占句柄——刷机过程中每个分区写完还要
+ *   等设备重新以 fastboot 出现，此刻再来一个 fastboot.exe 抢同一个接口，
+ *   刷机侧立刻得到 `Write to device failed (no link)` / `< waiting for any device >`，
+ *   于是"一刷机就不显示 Fastboot、而且刷得特别慢"。
+ *
+ * 所以只要有一个会独占 USB 的动作在跑，就直接返回上一次的快照，
+ * 不 fork 任何 adb/fastboot 进程。
+ */
+let statusSuspendDepth = 0;
+let lastStatusSnapshot = null;
+
+function suspendStatusProbe() {
+  statusSuspendDepth += 1;
+}
+
+function resumeStatusProbe() {
+  if (statusSuspendDepth > 0) statusSuspendDepth -= 1;
+}
+
+/** 这些动作会独占 USB 设备句柄，运行期间必须停掉状态轮询。 */
+const DEVICE_HOGGING_ACTIONS = new Set([
+  'firmware-flash',
+  'firmware-preview',
+  'firmware-flash-one',
+  'flash-slot-info',
+  'flash-boot',
+  'fastboot-reboot',
+  'reboot-fastboot',
+  'reboot-bootloader',
+  'flash-tea-core',
+  'flash-tea-product',
+  'backup-partitions',
+  'restore-partition',
+  'wipe-partition',
+  'fastboot-getvar',
+  'firmware-motoflashpro'
+]);
+
+function isDeviceHoggingAction(action) {
+  if (DEVICE_HOGGING_ACTIONS.has(action)) return true;
+  // 刷机页的动作基本都是 fastboot 独占，统一按前缀兜底。
+  return /^(firmware|flash|fastboot|reboot)-/.test(String(action || ''));
+}
+
+/**
+ * 在独占 USB 的动作期间跑一段逻辑（供 action_handlers 内部直接调用时使用）。
+ * 与 action:run 的 suspend/resume 计数共用同一个 depth，可安全嵌套。
+ */
+async function withStatusSuspended(task) {
+  suspendStatusProbe();
+  try {
+    return await task();
+  } finally {
+    resumeStatusProbe();
+  }
+}
+
+async function getStatus(requestedSerial = '') {
   if (statusInFlight) return statusInFlight;
+  // 有独占 USB 的动作在跑：直接回快照，绝不 fork fastboot.exe 去抢接口。
+  // 关掉轮询这件事必须绝对生效——哪怕还没有任何一次成功的状态快照
+  // （开机就直奔刷机页、或一上来就掉线），也不能退化成"照常探测"，
+  // 否则等于修复没生效。没有快照时回一个不带设备的占位状态。
+  if (statusSuspendDepth > 0) {
+    if (lastStatusSnapshot) return { ...lastStatusSnapshot, probing: true };
+    return {
+      mode: '未连接',
+      deviceText: '正在执行设备操作，状态检测已暂停，结束后自动恢复。',
+      driverIssue: null,
+      adbDevices: [],
+      fastbootDevices: [],
+      root: { ok: false, text: '' },
+      magisk: { state: '' },
+      props: {},
+      adbVersion: versionCache.adb,
+      fastbootVersion: versionCache.fastboot,
+      probing: true
+    };
+  }
   statusInFlight = (async () => {
     const adbResult = await adb(['devices', '-l'], { timeoutMs: 8000 });
     const fastbootResult = await fastboot(['devices', '-l'], { timeoutMs: 8000 });
     const adbDevices = parseAdbDevices(adbResult.stdout);
     const fastbootDevices = parseFastbootDevices(fastbootResult.stdout);
+    // 驱动异常检测：`???????????? fastboot` 或 no link 都说明设备在 Fastboot 但驱动不对。
+    // 旧版把这种情况落进"未连接"，用户完全不知道问题出在驱动上。
+    const fastbootIssue = detectFastbootDriverIssue(`${fastbootResult.stdout}${fastbootResult.stderr}`);
     const adbReady = adbDevices.some((d) => d.state === 'device');
     const unauthorized = adbDevices.some((d) => d.state === 'unauthorized');
-    const root = adbReady ? await getRootState() : { ok: false, text: '' };
-    const magisk = await getMagiskState(adbReady);
+    // V2.0.7 多设备修复：确定本次状态采集的目标设备。
+    // 优先用前端下拉框选中的 serial（必须确实在线且已授权），否则退回唯一在线设备，
+    // 再否则退化到第一台在线设备。这样选中哪台，电量/型号/root/magisk 就是哪台的。
+    const targetSerial = pickStatusTargetSerial(adbDevices, requestedSerial);
+    const root = adbReady ? await getRootState(targetSerial) : { ok: false, text: '' };
+    const magisk = await getMagiskState(adbReady, targetSerial);
 
     let mode = '未连接';
     let deviceText = '未检测到设备';
+    let driverIssue = null;
     if (fastbootDevices.length) {
       mode = 'Fastboot';
       deviceText = fastbootDevices.map((d) => `${d.serial} fastboot`).join('; ');
+    } else if (fastbootIssue.broken) {
+      // 设备已经在 Fastboot，但 Windows 驱动不对 → 明确告诉用户去修驱动，
+      // 而不是含糊地显示"未连接"让人以为没插好/没进 Fastboot。
+      mode = 'Fastboot 驱动异常';
+      deviceText = '手机已在 Fastboot，但 Windows 驱动未正确绑定（fastboot 通信失败）。请点「修复 Fastboot 驱动」。';
+      driverIssue = {
+        reason: 'fastboot 无法与设备通信',
+        hint: 'Windows 把 Fastboot 设备绑到了 ADB 驱动。点「修复 Fastboot 驱动」一键换绑 Google 官方 WinUSB 驱动。',
+        brokenCount: fastbootIssue.count
+      };
     } else if (adbReady) {
       mode = '系统模式';
       deviceText = adbDevices.filter((d) => d.state === 'device').map((d) => `${d.serial} ${d.detail}`).join('; ');
@@ -234,13 +470,15 @@ async function getStatus() {
       };
       const wanted = new Set(Object.values(keys));
       const propMap = {};
-      const allProps = await adb(['shell', 'getprop'], { timeoutMs: 8000 });
+      const allProps = await adbForSerial(targetSerial, ['shell', 'getprop'], { timeoutMs: 8000 });
       for (const line of lines(allProps.stdout)) {
         const propMatch = line.match(/^\[([^\]]+)\]:\s*\[(.*)\]$/);
         if (propMatch && wanted.has(propMatch[1])) propMap[propMatch[1]] = propMatch[2];
       }
       for (const [key, prop] of Object.entries(keys)) props[key] = propMap[prop] || '';
-      props.battery = await getAdbValue('dumpsys battery | grep level');
+      // 兼容旧版：若新采集失败（部分定制 ROM 无 dumpsys battery），退回单行 level。
+      // V2.0.7：两条链都带 serial，多设备时采到的是 targetSerial 的电量。
+      props.battery = await getAdbText('dumpsys battery', targetSerial) || await getAdbValue('dumpsys battery | grep level', targetSerial);
     } else if (fastbootDevices.length) {
       const slot = await fastboot(['getvar', 'current-slot'], { timeoutMs: 8000 });
       const text = `${slot.stdout}${slot.stderr}`;
@@ -257,17 +495,23 @@ async function getStatus() {
       versionCache.fastboot = fastbootV.stdout.trim();
     }
 
-    return {
+    const snapshot = {
       mode,
       deviceText,
+      driverIssue,
       adbDevices,
       fastbootDevices,
+      // V2.0.7：本次状态采集真正作用的目标设备。前端据此显示电量/型号归属，
+      // 多设备时明确告诉用户"当前显示的是哪台"，不再把所有字段混成一份。
+      targetSerial,
       root,
       magisk,
       props,
       adbVersion: versionCache.adb,
       fastbootVersion: versionCache.fastboot
     };
+    lastStatusSnapshot = snapshot;
+    return snapshot;
   })();
   try {
     return await statusInFlight;
@@ -280,11 +524,18 @@ function sendLog(text) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('log', text);
 }
 
+// V2.0.5 安装进度：和刷机一样用结构化事件，而不是让前端解析日志字符串。
+// 日志面板只有切到「运行日志」页才看得到，用户在应用管理页点完批量安装后
+// 既不知道正在装哪个，也不知道成了几个——这条通道专门喂安装进度弹窗。
+function sendInstallProgress(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('install-progress', payload);
+}
+
 const deviceRebooter = createDeviceRebooter({ adb, fastboot, log: sendLog });
 
-async function findPartition(part) {
+async function findPartition(part, serial = '') {
   const script = `for d in /dev/block/by-name /dev/block/bootdevice/by-name /dev/block/platform/*/by-name; do if [ -e "$d/${part}" ]; then echo "$d/${part}"; exit 0; fi; done; exit 1`;
-  const result = await adb(['shell', 'su', '-c', shellArg(script)], { timeoutMs: 10000 });
+  const result = await adbForSerial(serial, ['shell', 'su', '-c', shellArg(script)], { timeoutMs: 10000 });
   if (result.code !== 0) return '';
   return lines(result.stdout)[0] || '';
 }
@@ -327,9 +578,9 @@ async function extractFirmwareZip(zipPath) {
   return { folder: path.dirname(xmlPath), rootDir: target, xmlPath, extracted: target, explicitXml: false };
 }
 
-async function extractPartition(part, outDir) {
+async function extractPartition(part, outDir, serial = '') {
   sendLog(`\n[提取] 正在查找 ${part} ...\n`);
-  const partPath = await findPartition(part);
+  const partPath = await findPartition(part, serial);
   if (!partPath) {
     sendLog(`[跳过] 未找到 ${part}\n`);
     return { ok: false, skipped: true, part };
@@ -337,13 +588,13 @@ async function extractPartition(part, outDir) {
   const remoteDir = '/sdcard/adb_gaoji_extract';
   const remote = `${remoteDir}/${part}.img`;
   const local = uniqueOutputPath(outDir, `${part}.img`);
-  await adb(['shell', `mkdir -p ${remoteDir}`]);
+  await adbForSerial(serial, ['shell', `mkdir -p ${remoteDir}`]);
   sendLog(`[读取] ${partPath}\n`);
-  const dd = await adb(['shell', 'su', '-c', shellArg(`dd if=${partPath} of=${remote} bs=4096`)], { log: sendLog, timeoutMs: 60000 });
+  const dd = await adbForSerial(serial, ['shell', 'su', '-c', shellArg(`dd if=${partPath} of=${remote} bs=4096`)], { log: sendLog, timeoutMs: 60000 });
   if (dd.code !== 0) return { ok: false, part, error: dd.stderr || dd.stdout };
   sendLog(`[复制] ${local}\n`);
-  const pull = await adb(['pull', remote, local], { log: sendLog });
-  await adb(['shell', 'rm', '-f', remote]);
+  const pull = await adbForSerial(serial, ['pull', remote, local], { log: sendLog });
+  await adbForSerial(serial, ['shell', 'rm', '-f', remote]);
   return { ok: pull.code === 0, part, local, error: pull.stderr || pull.stdout };
 }
 
@@ -397,7 +648,9 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-ipcMain.handle('status:get', getStatus);
+// V2.0.7：status:get 接收前端下拉框选中的 serial，getStatus 据此采对应设备的状态。
+// 传参可选，老调用（无参数）仍走"唯一设备/首台设备"原逻辑，零回归。
+ipcMain.handle('status:get', (_event, serial = '') => getStatus(serial));
 
 ipcMain.handle('log:copy', (_event, text = '') => {
   clipboard.writeText(String(text));
@@ -425,7 +678,9 @@ const restoredActionHandlers = createActionHandlers({
   fastboot,
   runProcess,
   sendLog,
+  sendInstallProgress,
   getResourceRoot,
+  wirelessProfileStore,
   getMainWindow: () => mainWindow,
   getStatus,
   getSelectedFirmware: () => selectedFirmware,
@@ -467,19 +722,23 @@ async function dispatchAction(action, payload = {}) {
     case 'install-magisk': {
       const apk = path.join(getResourceRoot(), 'apk', 'alpha.apk');
       if (!fs.existsSync(apk)) return { code: 1, stdout: '', stderr: `内置 Alpha 面具不存在：${apk}` };
-      return adb(['install', '-r', apk], { log: sendLog });
+      // ★ 必须带 --user 0：这是 V1.2.1 修过的坑——不带的话装一个应用会
+      // 铺满所有分身空间，用户以为只装了主空间，实际每个分身都被写入。
+      return adbForSerial(payload.serial, ['install', '-r', '--user', '0', apk], { log: sendLog });
     }
     case 'install-apk': {
       const selected = await dialog.showOpenDialog(mainWindow, { filters: [{ name: 'APK', extensions: ['apk'] }], properties: ['openFile'] });
       if (selected.canceled || !selected.filePaths[0]) return { code: 1, stdout: '', stderr: '已取消' };
-      return adb(['install', '-r', selected.filePaths[0]], { log: sendLog });
+      // ★ 同上：老路径「安装 APK」曾经漏了 --user 0，V1.2.15 的多用户
+      // 防线在这里复发过一次，V2.0 一并收敛。
+      return adbForSerial(payload.serial, ['install', '-r', '--user', '0', selected.filePaths[0]], { log: sendLog });
     }
     case 'push-file': {
       const selected = await dialog.showOpenDialog(mainWindow, { properties: ['openFile', 'multiSelections'] });
       if (selected.canceled || !selected.filePaths.length) return { code: 1, stdout: '', stderr: '已取消' };
       const results = [];
       for (const file of selected.filePaths) {
-        const result = await adb(['push', file, `/sdcard/${path.basename(file)}`], { log: sendLog });
+        const result = await adbForSerial(payload.serial, ['push', file, `/sdcard/${path.basename(file)}`], { log: sendLog });
         results.push({ file, result });
         if (result.code !== 0) {
           return { code: result.code, stdout: results.map((item) => `${item.file}: ${item.result.code === 0 ? '成功' : '失败'}`).join('\n'), stderr: result.stderr || result.stdout };
@@ -838,22 +1097,22 @@ async function dispatchAction(action, payload = {}) {
       return { code: 0, stdout: `已打开匹配固件下载目录：${url}`, stderr: '' };
     }
     case 'check-root':
-      return adb(['shell', 'su', '-c', shellArg('id')], { log: sendLog, timeoutMs: 4000 });
+      return adbForSerial(payload.serial, ['shell', 'su', '-c', shellArg('id')], { log: sendLog, timeoutMs: 4000 });
     case 'check-magisk':
-      return adb(['shell', 'su', '-c', shellArg('magisk -v')], { log: sendLog, timeoutMs: 4000 });
+      return adbForSerial(payload.serial, ['shell', 'su', '-c', shellArg('magisk -v')], { log: sendLog, timeoutMs: 4000 });
     case 'extract-all': {
       const desktop = app.getPath('desktop');
       const bootDir = path.join(desktop, 'boot');
       const initDir = path.join(desktop, 'init_boot');
       const results = [];
-      for (const part of ['boot_a', 'boot_b']) results.push(await extractPartition(part, bootDir));
-      for (const part of ['init_boot_a', 'init_boot_b']) results.push(await extractPartition(part, initDir));
+      for (const part of ['boot_a', 'boot_b']) results.push(await extractPartition(part, bootDir, payload.serial));
+      for (const part of ['init_boot_a', 'init_boot_b']) results.push(await extractPartition(part, initDir, payload.serial));
       return { code: results.some((r) => r.ok) ? 0 : 1, stdout: JSON.stringify(results, null, 2), stderr: '' };
     }
     case 'extract-part': {
       const desktop = app.getPath('desktop');
       const out = payload.part.startsWith('init_boot') ? path.join(desktop, 'init_boot') : path.join(desktop, 'boot');
-      const result = await extractPartition(payload.part, out);
+      const result = await extractPartition(payload.part, out, payload.serial);
       return { code: result.ok ? 0 : 1, stdout: JSON.stringify(result, null, 2), stderr: result.error || '' };
     }
     case 'boot-image': {
@@ -910,6 +1169,60 @@ async function dispatchAction(action, payload = {}) {
      * 前者才是"用我的原厂 boot 做"的正确做法：保留用户的
      * kernel / header / 签名块，只注入 Tea 运行时要用的文件。
      */
+    /**
+     * Tea 制作 · 导出成功 boot 与失败点台账。
+     *
+     * 用户要求「看一下 Tea和国网共存 会话记录，这几天失败的点、成功的 boot、
+     * 模板都增加上 Tea 制作」。台账只做成一份静态 md 放在桌面，下次打开软件
+     * 还是看不到；做成主进程动作后，Tea 制作面板一键就能导出当前版本的事实台账。
+     *
+     * 报告内容全部来自 src/tea_recipe_ledger.js（纯数据模块），并附上本次
+     * 模板库的实际状态（版本 / 模板数 / 自动供体是谁），让用户能核对软件里
+     * 装的到底是不是归档里那些已验证成功件。
+     */
+    case 'tea-recipe-ledger': {
+      const library = path.join(getResourceRoot(), 'tea-templates');
+      const manifestPath = path.join(library, 'manifest.json');
+      let manifestNote = '模板清单：未读取到（不影响台账本身）';
+      let donorNote = '自动供体：未读取到模板清单';
+      try {
+        if (fs.existsSync(manifestPath)) {
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const donor = teaMatcher.pickTeaDonor(manifest, library, (p) => fs.existsSync(p));
+          manifestNote = `模板库：${manifest.version || '未标注版本'} / ${(manifest.templates || []).length} 个模板`;
+          donorNote = donor
+            ? `自动制作供体：${donor.template.id}（${donor.template.model} / Android ${donor.template.android}）`
+            : '自动制作供体：模板库里没有可用供体';
+        }
+      } catch (error) {
+        manifestNote = `模板清单读取失败：${error.message}`;
+      }
+
+      const workspace = path.join(app.getPath('desktop'), 'Tea制作');
+      fs.mkdirSync(workspace, { recursive: true });
+      const target = uniqueOutputPath(workspace, 'Tea制作-成功boot与失败点台账.md');
+      const header = [
+        `# Tea 制作 · 成功 boot 与失败点台账`,
+        ``,
+        `> 导出时间：${new Date().toLocaleString('zh-CN')}`,
+        `> 软件版本：${APP_VERSION}`,
+        `> ${manifestNote}`,
+        `> ${donorNote}`,
+        ``,
+        `---`,
+        ``
+      ].join('\n');
+      fs.writeFileSync(target, header + teaRecipeLedger.buildLedgerReport(), 'utf8');
+      sendLog(`[Tea 制作] 台账已导出：${target}\n`);
+      await shell.openPath(target);
+      return {
+        code: 0,
+        stdout: `台账已导出：${target}\n\n${manifestNote}\n${donorNote}\n\n` +
+          `内容：4 代核心指纹表 / ${teaRecipeLedger.SUCCESS_BOOTS.length} 张已验证成功 boot / ` +
+          `${teaRecipeLedger.FAILURE_CASES.length} 条失败点 / ${teaRecipeLedger.HARD_RULES.length} 条硬约束 / 模板库与归档对照。`,
+        stderr: ''
+      };
+    }
     case 'tea-boot-builder': {
       const library = path.join(getResourceRoot(), 'tea-templates');
       const manifestPath = path.join(library, 'manifest.json');
@@ -1004,6 +1317,12 @@ async function dispatchAction(action, payload = {}) {
           `签名块：保留原厂（${recheck.signatureSize} 字节）`,
           avbNote,
           '',
+          '刷入前请逐条核对（来自 Tea 制作台账的硬约束）：',
+          ...teaRecipeLedger.HARD_RULES.map((rule, i) => `  ${i + 1}. ${rule}`),
+          '',
+          '本次模板库与归档结论对照：',
+          ...teaRecipeLedger.TEMPLATE_AUDIT.map((t) => `  · ${t.softwareId}：${t.action}`),
+          '',
           '制作步骤：',
           ...built.report.map((line) => `  · ${line}`)
         ].join('\n');
@@ -1047,9 +1366,28 @@ ipcMain.handle('action:run', async (_event, action, payload = {}) => {
   }
   const taskId = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   activeActionTask = taskId;
+  // V2.0.4：刷机类动作独占 USB 句柄，期间必须停掉状态轮询，
+  // 否则前端的 7 秒定时器会不停 fork `fastboot devices`，把正在刷机的接口抢掉，
+  // 表现为「一刷机左下角就变未连接」+「刷得特别慢」。
+  const hogging = isDeviceHoggingAction(action);
+  if (hogging) suspendStatusProbe();
+  // V2.0：每个新任务开始前清空取消标志，避免上一次的「已中止」污染新任务。
+  cancelRequested = false;
   recordActionEvent(taskId, action, 'running', payload);
   try {
     const result = await dispatchAction(action, payload);
+    if (cancelRequested) {
+      // 用户中途请求了中止：统一返回 cancelled，界面不会把它当成普通失败，
+      // 也不会把「被 kill 的半截命令」误报成成功。
+      const cancelled = {
+        ...result,
+        code: 9009,
+        cancelled: true,
+        stderr: `${result.stderr ? `${result.stderr}\n` : ''}任务已由用户中止，可能只完成了一部分。\n如果正在刷机，请勿断开 USB，必要时重新执行一次以回到一致状态。`
+      };
+      recordActionEvent(taskId, action, 'cancelled', payload, cancelled);
+      return { ...cancelled, taskId };
+    }
     recordActionEvent(taskId, action, result.code === 0 ? 'completed' : 'failed', payload, result);
     return { ...result, taskId };
   } catch (error) {
@@ -1058,7 +1396,30 @@ ipcMain.handle('action:run', async (_event, action, payload = {}) => {
     return { ...result, taskId };
   } finally {
     activeActionTask = null;
+    activeChild = null;
+    cancelRequested = false;
+    if (hogging) resumeStatusProbe();
   }
+});
+
+/**
+ * V2.0 任务取消：渲染进程只发一个信号，主进程负责 kill 当前子进程并置上
+ * 粘性标志，让循环类动作在下一轮自然停下。
+ *
+ * 不等待任务结束、不强行改界面状态 —— 界面状态由 action:run 的返回值
+ * （cancelled: true）统一收敛，避免「后端已完成、界面还显示正在执行」。
+ */
+ipcMain.handle('action:cancel', () => {
+  if (!activeActionTask) {
+    return { code: 409, stdout: '', stderr: '当前没有正在执行的任务。' };
+  }
+  cancelRequested = true;
+  const child = activeChild;
+  if (child && !child.killed) {
+    try { child.kill(); } catch (_) { /* 进程可能刚好退出，忽略 */ }
+  }
+  recordActionEvent(activeActionTask, 'action:cancel', 'cancelled', {});
+  return { code: 0, stdout: '已请求中止当前任务', stderr: '' };
 });
 
 // 全局异常落盘：此前只有渲染进程控制台日志，主进程崩溃不留痕迹。
@@ -1086,4 +1447,3 @@ process.on('uncaughtException', (error) => {
 
 process.on('unhandledRejection', (reason) => {
   recordCrash('主进程未处理的 Promise 拒绝', reason);
-});

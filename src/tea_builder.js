@@ -1,3 +1,4 @@
+ }
 /**
  * Tea boot 移植引擎：用原厂 boot 当外壳，注入 Tea 核心。
  *
@@ -206,4 +207,4 @@ function build(stockBuffer, donorBuffer, options = {}) {
   return { buffer: built.buffer, report, vbmetaMoved: built.moved };
 }
 
-module.exports = { build, extractDonor, inflateRamdisk, deflateRamdisk, withStockSha1, TeaBuildError, TEA_PAYLOAD, TEA_BOOTSTRAP };
+module.exports = { build, extractDonor, inflateRamdisk, deflateRamdisk, withStockSha1, TeaBuildError, TEA_PAYLOAD, TEA_BOOTSTRAP

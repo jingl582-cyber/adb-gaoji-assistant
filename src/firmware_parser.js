@@ -1,3 +1,4 @@
+];
 /**
  * 固件刷机包的 XML 解析与命令生成。
  *
@@ -144,4 +145,3 @@ module.exports = {
   parseXmlAttributes,
   parseFirmwareXml,
   firmwareReport
-};

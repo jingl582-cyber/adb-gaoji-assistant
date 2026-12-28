@@ -1,10 +1,38 @@
-const fs = require('fs');
+"
+}const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { createAppPackageQuery } = require('./app_package_query');
 const clonePolicy = require('./clone_policy');
+const appScopePolicy = require('./app_scope_policy');
 const apkPackageReader = require('./apk_package_reader');
+const { parseAdbDevices } = require('./adb_parser');
+const wirelessProfile = require('./wireless_profile');
+const apkLibrary = require('./apk_library');
+const apkMeta = require('./apk_meta');
+const fastbootDriver = require('./fastboot_driver');
+const wirelessDisconnect = require('./wireless_disconnect');
+const wirelessIp = require('./wireless_ip');
+
+/**
+ * 2026-10-23「谁禁用了 Google 三件套」取证定案（存档：
+ * D:\安卓ADB搞机\0-手机取证-Google禁用事件-2026-10-23\01-取证报告-谁禁用了Google三件套.md）。
+ *
+ * 国行 Moto ROM 的 com.motorola.cn.prcsettingsext 在 BOOT_COMPLETED 时
+ * 把三件套设为 enabled=2（package-restrictions.xml 里
+ * enabledCaller="com.motorola.cn.prcsettingsext"）。普通 adb shell 的
+ * `pm enable` 会报 "SecurityException: Shell cannot change component state"，
+ * 必须 /system/bin/teu（TeaSU）提权才放行；`su -c` / `tea su -c` 在这台机器上
+ * 都不给权。下面三个动作只补这条最新结论，旧的十个 gms-* 按钮一律不动。
+ */
+const GMS_CORE_PACKAGES = [
+  ['服务框架 GSF', 'com.google.android.gsf'],
+  ['Play 服务', 'com.google.android.gms'],
+  ['Play 商店', 'com.android.vending']
+];
+const GMS_CULPRIT_PACKAGE = 'com.motorola.cn.prcsettingsext';
+const GMS_BOOT_DISABLE_RECEIVER = `${GMS_CULPRIT_PACKAGE}/.googleswitch.GoogleSwitchReceiver`;
 
 const ACTION_IDS = [
   'adb-diagnose', 'adb-reboot-system', 'ai-copilot-scan', 'ai-export-report', 'ai-full-diagnose',
@@ -21,6 +49,7 @@ const ACTION_IDS = [
   'flash-compatibility-gate', 'freeze-app-user0', 'freeze-apps-user0-batch', 'gms-deep-diagnose', 'gms-download-adapted',
   'gms-fix-app-license', 'gms-fix-crash', 'gms-import-local', 'gms-install-builtin',
   'gms-open-downloads', 'gms-open-google-switch', 'gms-persistent-fix', 'gms-uninstall',
+  'gms-forensic-diagnose', 'gms-restore-teu', 'gms-block-boot-disable',
   'install-aiwanji-toolbox', 'install-apk-batch', 'install-apk-single', 'install-bundled-adb-driver',
   'install-batch-paths', 'install-clone-tools', 'install-framework', 'install-lenovo-9008-driver', 'install-lenovo-deep-test',
   'install-users-manager', 'launch-package', 'lenovo-unlock-go', 'list-magisk-modules', 'list-packages', 'mirror-console', 'mirror-session-status',
@@ -30,7 +59,11 @@ const ACTION_IDS = [
   'start-freecontrol', 'start-mirror', 'start-mirror-hq', 'start-mirror-viewonly', 'stop-mirror', 'strategy-check',
   'task-queue-open', 'tea-clone-runtime-fix', 'unfreeze-app-user0', 'unfreeze-apps-user0-batch',
   'uninstall-package', 'uninstall-packages-batch',
-  'wireless-adb', 'wireless-mirror', 'wireless-pair'
+  'wireless-adb', 'wireless-mirror', 'wireless-pair',
+  'wireless-onekey', 'wireless-discover', 'wireless-profiles', 'wireless-profile-forget',
+  'wireless-reconnect', 'wireless-status', 'wireless-enable-port',
+  'apk-library-scan', 'apk-library-install', 'apk-library-add-dir',
+  'fastboot-driver-diagnose', 'fastboot-driver-fix', 'force-disconnect-wireless'
 ];
 
 /**
@@ -45,6 +78,12 @@ const ACTION_IDS = [
 function shellArg(command) {
   const value = command === null || command === undefined ? '' : String(command);
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** 从 dumpsys package 的 User 0 行里取 enabled= 数字（2=被系统级禁用，1=正常）。 */
+function gmsUser0Enabled(text) {
+  const row = String(text || '').split(/\r?\n/).find((line) => line.includes('User 0:')) || '';
+  return row.match(/enabled=(\d+)/)?.[1] || '-';
 }
 
 function parseWirelessEndpoint(host, port = 5555) {
@@ -74,7 +113,82 @@ function createActionHandlers(ctx) {
     getActionHistoryPath, getCommandHistoryPath, getRendererLogPath
   } = ctx;
   const spawnProcess = ctx.spawnProcess || require('child_process').spawn;
+  // V2.0.5：安装进度事件。缺省为空函数，单测/无界面场景不需要进度通道也能跑。
+  const emitInstallProgress = typeof ctx.sendInstallProgress === 'function'
+    ? ctx.sendInstallProgress
+    : () => {};
   const mirrorSessions = new Map();
+
+  /**
+   * V2.0 beta 安装包库：默认只扫「桌面 / 下载 / ADB搞机助手输出」顶层，
+   * 不递归、上限 300 个文件，避免把整个盘翻一遍。
+   * ★ 全程只读本地文件，绝不联网；安装仍走 installFiles + 危险动作闸。
+   */
+  const defaultLibraryDirs = () => {
+    const desktop = app.getPath('desktop');
+    const home = app.getPath('home');
+    return [
+      desktop,
+      path.join(home, 'Downloads'),
+      path.join(desktop, 'ADB搞机助手输出')
+    ].filter((dir) => dir && fs.existsSync(dir));
+  };
+
+  /**
+   * 一次 ADB 往返读「手机上所有第三方包 → versionCode」。
+   * 设备没连或读失败时返回空表（索引退化为只显示本地信息，不误报）。
+   * 走 adbFor 绑定所选序列号，绝不裸 adb()，不触犯多设备防线。
+   */
+  async function readDeviceVersions(payload) {
+    const guard = await requireSelectedAdb(payload);
+    // 返回 null 表示「根本没连上设备」，与「设备在线但一个第三方包都没有」（{}）区分开：
+    // 前者不能把每个包都判成「未安装」，那是在骗人。
+    if (guard) return null;
+    try {
+      const result = await adbFor(payload, ['shell', 'pm', 'list', 'packages', '-3', '--show-versioncode'], { timeoutMs: 15000 });
+      return result.code === 0 ? apkLibrary.parseDevicePackages(result.stdout) : {};
+    } catch (_) { return null; }
+  }
+
+  // V2.0 无线档案：生产由 main.js 注入本地 JSON store；测试不注入时纯内存，
+  // 既能完整验证「记住 → 列出 → 忘记」链路，又不在测试机留下任何文件。
+  // ★ 全程本地文件，绝不联网。
+  const profileStore = ctx.wirelessProfileStore || null;
+  let profiles = wirelessProfile.loadProfiles(profileStore?.read?.());
+  // detectDeviceIp 读不到 Wi-Fi IP 时留下的精准诊断（纯内存，供按钮文案使用）。
+  let lastIpProblem = '';
+  const persistProfiles = () => {
+    if (!profileStore?.write) return;
+    try { profileStore.write(wirelessProfile.saveProfiles(profiles)); } catch (_) { /* 档案写失败不影响主流程 */ }
+  };
+  const reconnectSleep = ctx.reconnectSleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  /**
+   * W4：取代旧的固定 setTimeout(2000)。
+   * adb tcpip 会让这台设备的 adbd 重启，USB 条目会短暂变成 offline / unauthorized，
+   * 等它重新以 device 状态出现就可以 connect。快机器第一次查询即命中（零等待），
+   * 慢机器按指数退避轮询，总时长有上限，绝不无限等。
+   */
+  async function waitForAdbd(payload, timeoutMs) {
+    const serial = serialName(payload);
+    const plan = wirelessProfile.pollPlan({ timeoutMs: timeoutMs ?? 3000 });
+    for (const delay of plan.delays) {
+      const result = await adb(['devices']);
+      const online = lines(result.stdout).some((line) =>
+        line.split(/\s+/, 1)[0] === serial && /\sdevice(?:\s|$)/.test(line));
+      if (online) return true;
+      await reconnectSleep(delay);
+    }
+    return false;
+  }
+
+  /** W2：读本机 ARP 缓存文本（只读，不主动发包、不联网）。 */
+  async function readLocalArp() {
+    try {
+      const result = await runProcess('arp', ['-a'], { timeoutMs: 5000 });
+      return result?.stdout || '';
+    } catch (_) { return ''; }
+  }
 
   const outputRoot = () => {
     const dir = path.join(app.getPath('desktop'), 'ADB搞机助手输出');
@@ -127,6 +241,24 @@ function createActionHandlers(ctx) {
     const sanitized = String(value || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '') || '_';
     return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(sanitized) ? `_${sanitized}` : sanitized;
   };
+  /**
+   * V2.0.3：导出 APK 用界面显示的应用名命名，不再一律叫 base.apk。
+   * - 只有主包 base.apk 改名；split_config.* 等分包保留原名，避免多 APK 互相覆盖。
+   * - label 来自设备 helper 的 label_b64（见 app_package_query.js），属不可信输入：
+   *   复用 safeStorageSegment 清洗非法字符/保留设备名，按码点限长 60 防 MAX_PATH。
+   * - 前端未传 label（旧版本或直接 IPC）时完全回退旧行为，零回归。
+   * - 重名交由 uniqueOutputPath 追加 _1/_2，绝不覆盖已有文件。
+   */
+  const exportApkTarget = (dir, item, label) => {
+    const name = path.basename(item);
+    const raw = String(label || '').trim();
+    if (!raw || !/^base[.]apk$/i.test(name)) return path.join(dir, name);
+    const safe = safeStorageSegment(Array.from(raw).slice(0, 60).join(''));
+    // 清洗后为空（如 "..." / 全非法字符）或仍残留 ".." 路径片段 → 回退旧文件名，
+    // 绝不产出 _.apk 这种垃圾名，也绝不让 label 拼出越界路径。
+    if (safe === '_' || safe.includes('..')) return path.join(dir, name);
+    return uniqueOutputPath(dir, `${safe}.apk`);
+  };
   const storageExportTarget = (root, remotePath, fallbackName) => {
     const relativeSegments = remotePath.slice('/sdcard/'.length).split('/').filter(Boolean).map(safeStorageSegment);
     const relativeName = relativeSegments.length ? relativeSegments : [fallbackName];
@@ -169,13 +301,31 @@ function createActionHandlers(ctx) {
     if (!serial) return Promise.resolve(fail('没有选择有效的 ADB 设备。', 2));
     return adb(['-s', serial, ...args], options);
   };
+  // V2.0.8 零回归辅助：有 serial 就精确 targeting 选中设备（多设备不串台）；
+  // 无 serial 时降级为裸 adb —— 老调用/无界面/自动化脚本不经 runAction 注入 serial，
+  // 单设备时 adb() 会自动补 -s，行为与旧版一致。生产环境前端总会注入 serial 走精确分支。
+  const adbTarget = (payload, args, options) => {
+    const serial = serialName(payload);
+    return serial ? adb(['-s', serial, ...args], options) : adb(args, options);
+  };
   const appPackageQuery = createAppPackageQuery({ adb, getResourceRoot, sendLog });
 
   async function requireAdb() {
     const result = await adb(['devices', '-l']);
-    const devices = lines(result.stdout).filter((line) => !line.startsWith('List of devices'));
-    if (devices.some((line) => /\sdevice(?:\s|$)/.test(line))) return null;
-    if (devices.some((line) => /\sunauthorized(?:\s|$)/.test(line))) return fail('手机已连接但未授权 USB 调试，请在手机上点击允许。', 2);
+    // 必须用 parseAdbDevices：它已经剔除模拟器。
+    // 旧写法直接匹配 ` device ` 文本，模拟器也算「设备在线」，
+    // 于是守卫放行，后面真正带设备参数的命令再撞上 `more than one device/emulator`。
+    const devices = parseAdbDevices(result.stdout);
+    const ready = devices.filter((device) => device.state === 'device');
+    // 只要有一台真机在线就放行。
+    // 刻意不在这里要求「唯一」：同一台手机同时用 USB 线和无线调试连着时，
+    // 设备列表里会出现两个条目（一个是序列号，一个是 192.168.x.x:5555），
+    // 这是完全正常的用法，拦下来会误伤无线投屏和无线调试。
+    // 「多台设备该用哪台」交给 adb() 处理：它只在唯一时才自动补 -s。
+    if (ready.length) return null;
+    if (devices.some((device) => device.state === 'unauthorized')) {
+      return fail('手机已连接但未授权 USB 调试，请在手机上点击允许。', 2);
+    }
     return fail('未检测到已授权的 ADB 设备，请连接手机并开启 USB 调试。', 2);
   }
 
@@ -235,8 +385,9 @@ function createActionHandlers(ctx) {
     return hash.digest('hex').toUpperCase();
   }
 
-  async function collectDeviceFacts() {
-    const status = await getStatus();
+  async function collectDeviceFacts(payload = {}) {
+    // V2.0.8 多设备修复：诊断采集显式 targeting 选中设备，status 与 facts 同源。
+    const status = await getStatus(serialName(payload));
     const facts = { generatedAt: new Date().toISOString(), status };
     if (status.mode === '系统模式') {
       const commands = {
@@ -248,7 +399,7 @@ function createActionHandlers(ctx) {
         users: ['shell', 'pm', 'list', 'users'],
         packages: ['shell', 'pm', 'list', 'packages', '-3']
       };
-      for (const [name, args] of Object.entries(commands)) facts[name] = textOf(await adb(args));
+      for (const [name, args] of Object.entries(commands)) facts[name] = textOf(await adbTarget(payload, args));
     }
     if (status.mode === 'Fastboot') facts.fastboot = textOf(await fastboot(['getvar', 'all']));
     return facts;
@@ -266,8 +417,8 @@ function createActionHandlers(ctx) {
     return items;
   }
 
-  async function diagnosticReport(title, save = false) {
-    const facts = await collectDeviceFacts();
+  async function diagnosticReport(title, save = false, payload = {}) {
+    const facts = await collectDeviceFacts(payload);
     const report = [title, `时间：${new Date().toLocaleString('zh-CN')}`, '', JSON.stringify(facts, null, 2), '', '建议：', ...recommendations(facts).map((item) => `- ${item}`)].join('\n');
     if (!save) return ok(report);
     const target = writeReport(title.replace(/[^0-9A-Za-z\u4e00-\u9fa5]+/g, '_'), report);
@@ -307,8 +458,8 @@ function createActionHandlers(ctx) {
    * `pm list users` 在极少数精简系统上可能不可用，此时返回空数组，
    * 调用方会退化为"只装主空间"，不会因此中断安装。
    */
-  async function listDeviceUsers() {
-    const result = await adb(['shell', 'pm', 'list', 'users'], { timeoutMs: 8000 });
+  async function listDeviceUsers(payload = {}) {
+    const result = await adbTarget(payload, ['shell', 'pm', 'list', 'users'], { timeoutMs: 8000 });
     if (result.code !== 0) return [];
     return clonePolicy.parseUserSpaces(result.stdout);
   }
@@ -325,8 +476,8 @@ function createActionHandlers(ctx) {
    * 只查第三方包（-3）：系统包在分身里通常不存在，查了是浪费往返。
    * 所有用户合并成一次 shell 调用，10 个分身也只需一次 adb 进程启动。
    */
-  async function captureCloneSnapshot() {
-    const users = await listDeviceUsers();
+  async function captureCloneSnapshot(payload = {}) {
+    const users = await listDeviceUsers(payload);
     if (users.length <= 1) return null; // 没有分身，不需要这套逻辑
     const clones = clonePolicy.cloneUsers(users);
 
@@ -335,7 +486,7 @@ function createActionHandlers(ctx) {
       parts.push(`echo "=USER${user.id}="`);
       parts.push(`pm list packages -3 --user ${user.id} 2>/dev/null | sed "s/^package://"`);
     }
-    const result = await adb(['shell', parts.join('; ')], { timeoutMs: 30000 });
+    const result = await adbTarget(payload, ['shell', parts.join('; ')], { timeoutMs: 30000 });
     if (result.code !== 0) return null;
 
     const primaryPackages = [];
@@ -379,6 +530,11 @@ function createActionHandlers(ctx) {
    * @param {object} options.cloneSnapshot 安装前拍的分身分布快照
    */
   async function installAndroidFile(file, options = {}) {
+    // V2.0.9：安装阶段回调。adb install 本身不输出百分比，主进程只能在
+    // 真实节点上打锚点，前端据此补间出连续百分比（详见 src/install_progress.js）。
+    const onStage = typeof options.onStage === 'function' ? options.onStage : () => {};
+    onStage('prepare');
+
     const isSplit = path.extname(file).toLowerCase() !== '.apk';
     let temp = '';
     let apks = [];
@@ -398,11 +554,14 @@ function createActionHandlers(ctx) {
     const installArgs = isSplit
       ? ['install-multiple', '-r', '--user', String(clonePolicy.PRIMARY_USER), ...apks]
       : ['install', '-r', '--user', String(clonePolicy.PRIMARY_USER), file];
-    const result = await adb(installArgs, { log: sendLog });
+    // 从这里开始 adb 把包体流式送到设备并触发 PMS 安装，是耗时最长的一段。
+    onStage('transfer');
+    const result = await adbTarget(options.payload || {}, installArgs, { log: sendLog });
 
     let notes = [];
     if (result.code === 0 && options.cloneSnapshot) {
-      notes = await applyClonePolicy(options.cloneSnapshot, pkg);
+      onStage('clone');
+      notes = await applyClonePolicy(options.cloneSnapshot, pkg, options.payload || {});
     }
     if (temp) fs.rmSync(temp, { recursive: true, force: true });
 
@@ -420,7 +579,7 @@ function createActionHandlers(ctx) {
    *   - 该包在快照里存在于哪些分身 -> 就对那些分身 install-existing；
    *   - 一个分身都没装过该包 -> 什么都不做（这正是"不新建分身"的关键）。
    */
-  async function applyClonePolicy(snapshot, pkg) {
+  async function applyClonePolicy(snapshot, pkg, payload = {}) {
     const clones = snapshot.clones || [];
     if (!clones.length) return [];
 
@@ -439,7 +598,7 @@ function createActionHandlers(ctx) {
 
     const applied = [];
     for (const userId of targetClones) {
-      const r = await adb(
+      const r = await adbTarget(payload,
         ['shell', 'cmd', 'package', 'install-existing', '--user', String(userId), target],
         { log: sendLog }
       );
@@ -452,36 +611,53 @@ function createActionHandlers(ctx) {
     ];
   }
 
-  async function installFiles(files, title) {
-    const guard = await requireAdb();
+  async function installFiles(files, title, payload = {}) {
+    const guard = serialName(payload) ? await requireSelectedAdb(payload) : await requireAdb();
     if (guard) return guard;
     if (!files.length) return fail('没有选择安装包。');
 
     // 一次安装动作只拍一次快照：同一批里的多个包共用。
     // 设备没有分身时 captureCloneSnapshot 返回 null，安装退化为纯 --user 0。
-    const cloneSnapshot = await captureCloneSnapshot();
+    const cloneSnapshot = await captureCloneSnapshot(payload);
     if (cloneSnapshot) {
       sendLog(`[分身策略] 检测到 ${cloneSnapshot.clones.length} 个分身空间，仅安装到主空间；原有该应用的分身会同步更新。\n`);
     }
 
     const results = [];
+    const failedNames = [];
     let failures = 0;
     const total = files.length;
     // 多个包时带进度和汇总，让用户知道"共几个、还剩几个、成了几个"；
     // 只装一个包时这些信息反而啰嗦，保持原来的简洁输出。
     const batched = total > 1;
+    // 界面进度弹窗靠这些结构化事件驱动：日志面板只有切到「运行日志」才可见，
+    // 用户在应用管理页看不到逐包进度和成败，只能干等。
+    emitInstallProgress({ phase: 'start', title, total });
     for (let index = 0; index < total; index += 1) {
       const file = files[index];
       const name = path.basename(file);
+      emitInstallProgress({ phase: 'item', title, index: index + 1, total, name, file });
       sendLog(batched ? `[${title} ${index + 1}/${total}] ${name}\n` : `[${title}] ${name}\n`);
-      const result = await installAndroidFile(file, { cloneSnapshot });
+      // V2.0.9：把安装过程拆成真实阶段上报，前端在每个阶段的区间内做平滑补间，
+      // 于是弹窗里的百分比会持续往上爬（10% → 20% → …），而不是一直转圈。
+      const stageReporter = (stage) => emitInstallProgress({
+        phase: 'stage', title, index: index + 1, total, name, stage
+      });
+      const result = await installAndroidFile(file, { cloneSnapshot, payload, onStage: stageReporter });
       const succeeded = result.code === 0;
-      if (!succeeded) failures += 1;
+      if (!succeeded) {
+        failures += 1;
+        failedNames.push(name);
+      }
       // 文案固定成「安装成功 / 安装失败」：单个安装时这条就是最终结论，
       // 多包时它同时也是每个包的结论，不必再单独补一句。
       const verdict = succeeded ? '安装成功' : '安装失败';
       if (batched) sendLog(`  ${name}：${verdict}\n`);
       results.push(`${name}：${verdict}\n${textOf(result)}`);
+      emitInstallProgress({
+        phase: 'item-done', title, index: index + 1, total, name,
+        ok: succeeded, message: succeeded ? '' : textOf(result).slice(0, 200)
+      });
     }
 
     let summary = '';
@@ -491,10 +667,21 @@ function createActionHandlers(ctx) {
         (failures ? `，失败 ${failures} 个。` : '，全部成功。');
       sendLog(`\n${summary}\n`);
     }
+    emitInstallProgress({
+      phase: 'done', title, total,
+      success: total - failures, failed: failures, failures: failedNames
+    });
     return {
       code: failures ? 1 : 0,
       stdout: summary ? `${results.join('\n\n')}\n\n${summary}` : results.join('\n\n'),
-      stderr: failures ? `${failures} 个安装包失败。` : ''
+      // 带上每个包的真实报错：此前只回一句「N 个安装包失败」，
+      // adb 的原因（more than one device/emulator、INSTALL_FAILED_* 等）
+      // 全被吞掉，用户和排查的人都无从下手。
+      stderr: failures ? `${failures} 个安装包失败。\n` + results
+        .filter((item) => item.includes('安装失败'))
+        .map((item) => item.split('\n').slice(1).join(' ').trim())
+        .filter(Boolean)
+        .join('\n') : ''
     };
   }
 
@@ -508,12 +695,75 @@ function createActionHandlers(ctx) {
     if (!remote.length) return fail(`没有找到应用：${pkg}`);
     const dir = path.join(outputRoot(), '导出APK', `${pkg}_${stamp()}`);
     fs.mkdirSync(dir, { recursive: true });
+    const saved = [];
     for (const item of remote) {
-      const pulled = await adbFor(payload, ['pull', item, path.join(dir, path.basename(item))], { log: sendLog });
+      const target = exportApkTarget(dir, item, payload.appLabel);
+      const pulled = await adbFor(payload, ['pull', item, target], { log: sendLog });
       if (pulled.code !== 0) return pulled;
+      saved.push(path.basename(target));
     }
     await shell.openPath(dir);
-    return ok(`已导出 ${remote.length} 个 APK 到：${dir}`);
+    return ok(`已导出 ${saved.length} 个 APK 到：${dir}\n文件名：${saved.join('、')}`);
+  }
+
+  /**
+   * V2.0 作用范围：列出设备上的用户空间。
+   * ★ 必须走 adbFor（绑定界面选中的序列号），不能用裸 adb：
+   *   多设备 / 模拟器并存时裸 adb 会撞 more than one device/emulator。
+   */
+  async function scopeUsers(payload) {
+    const result = await adbFor(payload, ['shell', 'pm', 'list', 'users'], { timeoutMs: 8000 });
+    if (result.code !== 0) return [];
+    return clonePolicy.parseUserSpaces(result.stdout);
+  }
+
+  /**
+   * 一次 shell 往返取回「每个分身装了哪些第三方包」。
+   * 供 existing 档判断某包原本在哪些分身里，避免逐包逐用户各起一次 adb。
+   */
+  async function scopeClonePackages(payload, users) {
+    const clones = clonePolicy.cloneUsers(users);
+    if (!clones.length) return {};
+    const parts = [];
+    for (const user of clones) {
+      parts.push(`echo "=USER${user.id}="`);
+      parts.push(`pm list packages -3 --user ${user.id} 2>/dev/null | sed "s/^package://"`);
+    }
+    const result = await adbFor(payload, ['shell', parts.join('; ')], { timeoutMs: 30000, log: sendLog });
+    if (result.code !== 0) return {};
+    const byUser = {};
+    let current = 0;
+    for (const raw of lines(result.stdout)) {
+      const line = raw.trim();
+      const marker = line.match(/^=USER(\d+)=$/);
+      if (marker) { current = Number(marker[1]); byUser[current] = new Set(); continue; }
+      if (line && current && byUser[current]) byUser[current].add(line);
+    }
+    return byUser;
+  }
+
+  /**
+   * 解析一次写操作的作用范围。
+   * 默认档（primary）直接返回 [0]，零额外 adb 往返 —— 保持旧版响应速度与行为。
+   */
+  async function resolveWriteScope(payload, packages) {
+    const scope = appScopePolicy.parseScope(payload.scope);
+    const plan = { scope, installedByPkg: new Map() };
+    if (scope === appScopePolicy.SCOPES.PRIMARY) {
+      for (const pkg of packages) {
+        plan.installedByPkg.set(pkg, { targets: [appScopePolicy.PRIMARY_USER], reason: '按当前设置只作用主空间。', cloneCount: 0 });
+      }
+      return plan;
+    }
+    const users = await scopeUsers(payload);
+    const clonePackages = scope === appScopePolicy.SCOPES.EXISTING ? await scopeClonePackages(payload, users) : {};
+    for (const pkg of packages) {
+      const installedUsers = scope === appScopePolicy.SCOPES.EXISTING
+        ? appScopePolicy.installedClonesFromSnapshot({ clonePackages }, pkg)
+        : [];
+      plan.installedByPkg.set(pkg, appScopePolicy.resolveScope({ scope, users, installedUsers }));
+    }
+    return plan;
   }
 
   async function packageCommand(payload, args, label) {
@@ -523,8 +773,25 @@ function createActionHandlers(ctx) {
     if (!pkg) return fail('请输入有效的 Android 包名。');
     const installed = await adbFor(payload, ['shell', 'pm', 'path', pkg]);
     if (!lines(installed.stdout).length) return fail(`主系统中未找到应用：${pkg}`);
-    const result = await adbFor(payload, ['shell', ...args(pkg)], { log: sendLog });
-    return result.code === 0 ? ok(`${label}完成：${pkg}\n${textOf(result)}`) : result;
+
+    const plan = await resolveWriteScope(payload, [pkg]);
+    const resolved = plan.installedByPkg.get(pkg) || { targets: [appScopePolicy.PRIMARY_USER], reason: '' };
+    const perUser = [];
+    for (const userId of resolved.targets) {
+      const result = await adbFor(payload, ['shell', ...args(pkg, userId)], { log: sendLog });
+      perUser.push({ userId, code: result.code, message: textOf(result), raw: result });
+    }
+
+    // 只有主空间一个目标：完全沿用旧版返回，零回归。
+    if (perUser.length === 1 && resolved.targets[0] === appScopePolicy.PRIMARY_USER) {
+      const single = perUser[0].raw;
+      const note = plan.scope !== appScopePolicy.SCOPES.PRIMARY ? `\n（${resolved.reason}）` : '';
+      return single.code === 0 ? ok(`${label}完成：${pkg}${note}\n${textOf(single)}`) : single;
+    }
+    // 多空间：逐空间回显成败，失败的空间绝不静默跳过。
+    const summary = appScopePolicy.summarizePerUser(perUser);
+    const stdout = `${label}完成：${pkg}\n${resolved.reason}\n${summary.text}`;
+    return summary.failCount ? { code: 1, stdout, stderr: summary.text } : ok(stdout);
   }
 
   async function exportPackages(payload) {
@@ -547,9 +814,11 @@ function createActionHandlers(ctx) {
       }
       const packageDir = path.join(dir, pkg);
       fs.mkdirSync(packageDir, { recursive: true });
+      const appLabel = payload.appLabels?.[pkg];
       let error = '';
       for (const item of remote) {
-        const pulled = await adbFor(payload, ['pull', item, path.join(packageDir, path.basename(item))], { log: sendLog });
+        const target = exportApkTarget(packageDir, item, appLabel);
+        const pulled = await adbFor(payload, ['pull', item, target], { log: sendLog });
         if (pulled.code !== 0) { error = textOf(pulled) || 'APK 拉取失败'; break; }
       }
       if (error) failed.push({ packageName: pkg, message: error });
@@ -565,6 +834,8 @@ function createActionHandlers(ctx) {
     if (guard) return guard;
     const packages = packageNames(payload);
     if (!packages.length) return fail('没有选择有效的应用。');
+    // 一次动作只解析一次作用范围：整批共用同一份分身快照。
+    const plan = await resolveWriteScope(payload, packages);
     const succeeded = [];
     const failed = [];
     for (const [index, pkg] of packages.entries()) {
@@ -575,9 +846,15 @@ function createActionHandlers(ctx) {
         failed.push({ packageName: pkg, message: textOf(installed) || '主系统中未找到应用' });
         continue;
       }
-      const result = await adbFor(payload, ['shell', ...args(pkg)], { log: sendLog });
-      if (result.code === 0) succeeded.push(pkg);
-      else failed.push({ packageName: pkg, message: textOf(result) || `退出码 ${result.code}` });
+      const resolved = plan.installedByPkg.get(pkg) || { targets: [appScopePolicy.PRIMARY_USER], reason: '' };
+      const perUser = [];
+      for (const userId of resolved.targets) {
+        const result = await adbFor(payload, ['shell', ...args(pkg, userId)], { log: sendLog });
+        perUser.push({ userId, code: result.code, message: textOf(result) || `退出码 ${result.code}` });
+      }
+      const summary = appScopePolicy.summarizePerUser(perUser);
+      if (summary.failCount) failed.push({ packageName: pkg, message: summary.text });
+      else succeeded.push(pkg);
     }
     const stdout = `${label}完成：成功 ${succeeded.length} 个，失败 ${failed.length} 个。`;
     return { code: failed.length ? 1 : 0, stdout, stderr: failed.map((item) => `${item.packageName}：${item.message}`).join('\n'), data: { succeeded, failed } };
@@ -599,6 +876,13 @@ function createActionHandlers(ctx) {
     // MainWindowTitle 为空），用户看到的就是"提示已启动但没窗口"。
     // 改为非 detached 并捕获输出：既能拿到 scrcpy 的真实报错，
     // 也让窗口正常显示。
+    //
+    // V1.2.16：起不来窗口的真因是上面那组 detached + stdio:'ignore'，与 windowsHide 无关。
+    // windowsHide:true 只给子进程加 CREATE_NO_WINDOW，隐藏的是 conhost 控制台黑窗；
+    // scrcpy 用 SDL 自己 CreateWindow 建的画面窗口是另一个 HWND，完全不受影响。
+    // 所以 windowsHide 必须为 true：既消掉"打开投屏弹出 CMD 窗口"的体验问题，
+    // 又保留画面窗口与报错回显。main.js 的 runProcess() 用同样的写法跑 adb/fastboot，
+    // 已经是验证过的可行路径。切勿为了"稳妥"改回 false 或退回 detached+VBS 方案。
     let session;
     try {
       const launchArgs = serial ? ['--serial', serial, ...args] : args;
@@ -606,7 +890,7 @@ function createActionHandlers(ctx) {
         cwd: path.dirname(exe),
         detached: false,
         stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: false
+        windowsHide: true
       });
       session = { serial, pid: child.pid || 0, label, state: 'starting', startedAt: new Date().toISOString(), child, output: '' };
       mirrorSessions.set(sessionKey, session);
@@ -715,8 +999,8 @@ ${detail}`);
     return output;
   }
 
-  async function wirelessReport(title) {
-    const guard = await requireAdb();
+  async function wirelessReport(title, payload = {}) {
+    const guard = await requireSelectedAdb(payload);
     if (guard) return guard;
     const checks = [
       ['Wi-Fi', ['shell', 'cmd', 'wifi', 'status']],
@@ -728,7 +1012,7 @@ ${detail}`);
     ];
     const sections = [];
     for (const [name, args] of checks) {
-      const result = await adb(args);
+      const result = await adbFor(payload, args);
       let text = textOf(result);
       if (name.includes('日志')) text = lines(text).filter((line) => /wifi|wlan|bluetooth|radio|modem|fatal|error/i.test(line)).slice(-100).join('\n');
       sections.push(`【${name}】\n${text.slice(0, 12000) || '无输出'}`);
@@ -805,29 +1089,29 @@ ${detail}`);
   };
   handlers['adb-reboot-system'] = async (payload) => (await requireSelectedAdb(payload)) || adbFor(payload, ['reboot'], { log: sendLog });
   handlers['ai-copilot-scan'] = async () => diagnosticReport('智能协同扫描', false);
-  handlers['ai-smart-troubleshoot'] = async () => diagnosticReport('智能故障分析', false);
-  handlers['ai-full-diagnose'] = async () => diagnosticReport('完整设备诊断', true);
-  handlers['ai-super-plan'] = async () => diagnosticReport('维修执行方案', true);
-  handlers['ai-export-report'] = async () => diagnosticReport('综合修复报告', true);
-  handlers['device-report'] = async () => diagnosticReport('设备信息报告', true);
-  handlers['strategy-check'] = async () => diagnosticReport('维修策略报告', true);
-  handlers['refresh-profile'] = async () => {
-    const facts = await collectDeviceFacts();
+  handlers['ai-smart-troubleshoot'] = async (payload) => diagnosticReport('智能故障分析', false, payload);
+  handlers['ai-full-diagnose'] = async (payload) => diagnosticReport('完整设备诊断', true, payload);
+  handlers['ai-super-plan'] = async (payload) => diagnosticReport('维修执行方案', true, payload);
+  handlers['ai-export-report'] = async (payload) => diagnosticReport('综合修复报告', true, payload);
+  handlers['device-report'] = async (payload) => diagnosticReport('设备信息报告', true, payload);
+  handlers['strategy-check'] = async (payload) => diagnosticReport('维修策略报告', true, payload);
+  handlers['refresh-profile'] = async (payload) => {
+    const facts = await collectDeviceFacts(payload);
     const target = path.join(app.getPath('userData'), 'device-profile.json');
     fs.writeFileSync(target, `${JSON.stringify(facts, null, 2)}\n`, 'utf8');
     return ok(`设备档案已刷新：${target}\n${JSON.stringify(facts.status, null, 2)}`);
   };
-  handlers['save-device-snapshot'] = async () => {
-    const facts = await collectDeviceFacts();
+  handlers['save-device-snapshot'] = async (payload) => {
+    const facts = await collectDeviceFacts(payload);
     const target = writeReport('设备快照', JSON.stringify(facts, null, 2), 'json');
     return ok(`设备快照已保存：${target}`);
   };
-  handlers['compare-device-snapshot'] = async () => {
+  handlers['compare-device-snapshot'] = async (payload) => {
     const files = await chooseFiles({ title: '选择之前保存的设备快照', filters: [{ name: 'JSON 快照', extensions: ['json'] }] });
     if (!files[0]) return fail('已取消。');
     let previous;
     try { previous = JSON.parse(fs.readFileSync(files[0], 'utf8')); } catch (error) { return fail(`快照解析失败：${error.message}`); }
-    const current = await collectDeviceFacts();
+    const current = await collectDeviceFacts(payload);
     const before = JSON.stringify(previous, null, 2).split('\n');
     const after = JSON.stringify(current, null, 2).split('\n');
     const changed = [...new Set([...before, ...after])].filter((line) => before.includes(line) !== after.includes(line));
@@ -940,10 +1224,10 @@ ${detail}`);
     const result = await adbFor(payload, ['shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'], { log: sendLog });
     return result.code === 0 ? ok(`应用已启动：${pkg}\n${textOf(result)}`) : result;
   };
-  handlers['install-apk-single'] = async () => installFiles(await chooseFiles({ title: '选择 APK/APKS', filters: [{ name: 'Android 安装包', extensions: ['apk', 'apks', 'apkm', 'xapk'] }] }), '单个安装');
-  handlers['install-apk-batch'] = async () => {
+  handlers['install-apk-single'] = async (payload) => installFiles(await chooseFiles({ title: '选择 APK/APKS', filters: [{ name: 'Android 安装包', extensions: ['apk', 'apks', 'apkm', 'xapk'] }] }), '单个安装', payload);
+  handlers['install-apk-batch'] = async (payload) => {
     const folder = await chooseFolder('选择包含 APK/APKS 的文件夹');
-    return installFiles(folder ? walkFiles(folder, ['.apk', '.apks', '.apkm', '.xapk']) : [], '批量安装');
+    return installFiles(folder ? walkFiles(folder, ['.apk', '.apks', '.apkm', '.xapk']) : [], '批量安装', payload);
   };
   /**
    * 直接按路径批量安装（不弹选择框）。
@@ -960,18 +1244,18 @@ ${detail}`);
       if (fs.statSync(item).isDirectory()) picked.push(...walkFiles(item, ['.apk', '.apks', '.apkm', '.xapk']));
       else picked.push(item);
     }
-    return installFiles(picked, payload.label || '批量安装');
+    return installFiles(picked, payload.label || '批量安装', payload);
   };
-  handlers['install-framework'] = async () => installFiles(await chooseFiles({ title: '选择框架安装包', filters: [{ name: '框架 APK/APKS', extensions: ['apk', 'apks'] }], multiple: true }), '框架安装');
+  handlers['install-framework'] = async (payload) => installFiles(await chooseFiles({ title: '选择框架安装包', filters: [{ name: '框架 APK/APKS', extensions: ['apk', 'apks'] }], multiple: true }), '框架安装', payload);
   handlers['export-apk'] = exportPackage;
   handlers['export-apks-batch'] = exportPackages;
-  handlers['uninstall-package'] = async (payload) => packageCommand(payload, (pkg) => ['pm', 'uninstall', '--user', '0', pkg], '主用户卸载');
-  handlers['uninstall-packages-batch'] = async (payload) => packageBatchCommand(payload, (pkg) => ['pm', 'uninstall', '--user', '0', pkg], '批量卸载');
-  handlers['clear-app-data'] = async (payload) => packageCommand(payload, (pkg) => ['pm', 'clear', '--user', '0', pkg], '应用数据清理');
-  handlers['freeze-app-user0'] = async (payload) => packageCommand(payload, (pkg) => ['sh', '-c', shellArg(`pm suspend --user 0 ${pkg}; pm disable-user --user 0 ${pkg}`)], '应用冻结');
-  handlers['freeze-apps-user0-batch'] = async (payload) => packageBatchCommand(payload, (pkg) => ['sh', '-c', shellArg(`pm suspend --user 0 ${pkg}; pm disable-user --user 0 ${pkg}`)], '批量冻结');
-  handlers['unfreeze-app-user0'] = async (payload) => packageCommand(payload, (pkg) => ['sh', '-c', shellArg(`pm unsuspend --user 0 ${pkg}; pm enable --user 0 ${pkg}`)], '应用解冻');
-  handlers['unfreeze-apps-user0-batch'] = async (payload) => packageBatchCommand(payload, (pkg) => ['sh', '-c', shellArg(`pm unsuspend --user 0 ${pkg}; pm enable --user 0 ${pkg}`)], '批量解冻');
+  handlers['uninstall-package'] = async (payload) => packageCommand(payload, (pkg, u) => ['pm', 'uninstall', '--user', String(u), pkg], '主用户卸载');
+  handlers['uninstall-packages-batch'] = async (payload) => packageBatchCommand(payload, (pkg, u) => ['pm', 'uninstall', '--user', String(u), pkg], '批量卸载');
+  handlers['clear-app-data'] = async (payload) => packageCommand(payload, (pkg, u) => ['pm', 'clear', '--user', String(u), pkg], '应用数据清理');
+  handlers['freeze-app-user0'] = async (payload) => packageCommand(payload, (pkg, u) => ['sh', '-c', shellArg(`pm suspend --user ${u} ${pkg}; pm disable-user --user ${u} ${pkg}`)], '应用冻结');
+  handlers['freeze-apps-user0-batch'] = async (payload) => packageBatchCommand(payload, (pkg, u) => ['sh', '-c', shellArg(`pm suspend --user ${u} ${pkg}; pm disable-user --user ${u} ${pkg}`)], '批量冻结');
+  handlers['unfreeze-app-user0'] = async (payload) => packageCommand(payload, (pkg, u) => ['sh', '-c', shellArg(`pm unsuspend --user ${u} ${pkg}; pm enable --user ${u} ${pkg}`)], '应用解冻');
+  handlers['unfreeze-apps-user0-batch'] = async (payload) => packageBatchCommand(payload, (pkg, u) => ['sh', '-c', shellArg(`pm unsuspend --user ${u} ${pkg}; pm enable --user ${u} ${pkg}`)], '批量解冻');
   handlers['clear-storage-cache'] = async (payload) => {
     const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const result = await adbFor(payload, ['shell', 'pm', 'trim-caches', '999G'], { log: sendLog });
@@ -994,7 +1278,7 @@ ${detail}`);
   };
 
   handlers['gms-deep-diagnose'] = async (payload) => gmsDiagnose(payload, true);
-  handlers['gms-install-builtin'] = async () => installFiles(await gmsPackages(), '谷歌三件套安装');
+  handlers['gms-install-builtin'] = async (payload) => installFiles(await gmsPackages(), '谷歌三件套安装', payload);
   handlers['gms-import-local'] = async () => {
     const files = await chooseFiles({ title: '导入谷歌三件套 APK/APKS', filters: [{ name: 'Android 安装包', extensions: ['apk', 'apks', 'apkm', 'xapk'] }], multiple: true });
     if (!files.length) return fail('已取消。');
@@ -1061,6 +1345,81 @@ ${detail}`);
     return ok(details.join('\n'));
   };
 
+  // ---- 2026-10-23 取证定案补充的三个动作（谷歌三件套页原 11 个按钮一行不动）----
+  // 关键：普通 adb shell 改不了系统级 enabled=2，必须 /system/bin/teu（TeaSU）提权。
+  // su -c / tea su -c 在这台国行 Moto 上都不给权，切勿改回它们。
+  const gmsTeu = (payload, command, timeoutMs = 15000) =>
+    adbFor(payload, ['shell', '/system/bin/teu', '-c', shellArg(command)], { timeoutMs });
+
+  handlers['gms-forensic-diagnose'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const out = ['Google 三件套取证诊断（2026-10-23 定案口径）', ''];
+    out.push('① 三件套 enabled 状态（enabled=2 即被系统级禁用）：');
+    for (const [name, pkg] of GMS_CORE_PACKAGES) {
+      const dump = await adbFor(payload, ['shell', 'dumpsys', 'package', pkg]);
+      const text = textOf(dump);
+      const versionName = text.match(/versionName=([^\s]+)/)?.[1] || '-';
+      out.push(`  ${name} / ${pkg}`);
+      out.push(`    安装：${text.includes('versionCode=') ? '是' : '否'}  版本：${versionName}  User0 enabled=${gmsUser0Enabled(text)}`);
+    }
+    out.push('');
+    out.push('② 禁用清单里的 google 包（应为空）：');
+    const disabled = await adbFor(payload, ['shell', 'pm', 'list', 'packages', '-d']);
+    const googleRows = lines(disabled.stdout).filter((line) => /google|vending|gsf/i.test(line));
+    out.push(googleRows.length ? googleRows.map((line) => `  ${line}`).join('\n') : '  （空）');
+    out.push('');
+    out.push('③ 元凶组件（国行 Moto 国行服务扩展）：');
+    const culprit = await adbFor(payload, ['shell', 'dumpsys', 'package', GMS_CULPRIT_PACKAGE]);
+    const culpritText = textOf(culprit);
+    out.push(`  ${GMS_CULPRIT_PACKAGE}：${culpritText.includes('versionCode=') ? '已安装' : '未安装'}`);
+    out.push(`  开机自动关 Google 的接收器：${GMS_BOOT_DISABLE_RECEIVER}`);
+    out.push('  （用「禁止开机自动关 Google」按钮可将其禁用；当前状态请用该按钮结果核对）');
+    out.push('');
+    out.push('④ 那条「启用 Google Play 服务」通知计数（应为 0）：');
+    const notif = await adbFor(payload, ['shell', 'dumpsys', 'notification', '--noredact']);
+    out.push(`  ${(String(notif.stdout || '').match(/启用 Google Play 服务/g) || []).length}`);
+    out.push('');
+    out.push('结论：若 enabled=2 且禁用清单里有 google 包，根因是国行 ROM 的 PrcSettingsExt，');
+    out.push('普通 shell 无法恢复 —— 请用「teu 提权恢复三件套」+「禁止开机自动关 Google」。');
+    return ok(out.join('\n'));
+  };
+
+  handlers['gms-restore-teu'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const out = ['用 /system/bin/teu 提权恢复三件套（普通 shell 会报 SecurityException）', ''];
+    let allOk = true;
+    for (const [name, pkg] of GMS_CORE_PACKAGES) {
+      const enabled = await gmsTeu(payload, `pm enable --user 0 ${pkg}`);
+      const state = await adbFor(payload, ['shell', 'dumpsys', 'package', pkg]);
+      const after = gmsUser0Enabled(textOf(state));
+      const good = enabled.code === 0 && after === '1';
+      if (!good) allOk = false;
+      out.push(`  ${name} / ${pkg}`);
+      out.push(`    pm enable：${enabled.code === 0 ? 'OK' : textOf(enabled) || '失败'}  复查 enabled=${after}  ${good ? '✅' : '⚠️'}`);
+    }
+    out.push('');
+    out.push(allOk
+      ? '三件套已恢复为 enabled=1。若不希望重启后又被关回去，请再点「禁止开机自动关 Google」。'
+      : '部分组件未恢复：请确认手机已 root 且 /system/bin/teu 可用（Tea/teu 环境），再重试。');
+    return ok(out.join('\n'), { data: { allOk } });
+  };
+
+  handlers['gms-block-boot-disable'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const out = ['治本：禁掉国行 ROM 开机自动关 Google 的接收器', ''];
+    const result = await gmsTeu(payload, `pm disable --user 0 ${GMS_BOOT_DISABLE_RECEIVER}`);
+    out.push(`  ${GMS_BOOT_DISABLE_RECEIVER}`);
+    out.push(`  pm disable：${result.code === 0 ? 'OK' : textOf(result) || '失败'}`);
+    const state = await adbFor(payload, ['shell', 'dumpsys', 'package', GMS_CULPRIT_PACKAGE]);
+    const text = textOf(state);
+    out.push(`  元凶组件 ${GMS_CULPRIT_PACKAGE}：${text.includes('versionCode=') ? '存在' : '不存在/已移除'}`);
+    out.push('');
+    out.push(result.code === 0
+      ? '已禁用该 BOOT_COMPLETED 接收器，重启后不会再把三件套设回 enabled=2。'
+      : '禁用失败：请确认 /system/bin/teu 可用（Tea/teu 环境）；若 ROM 无此组件，说明不适用，忽略即可。');
+    return ok(out.join('\n'), { data: { disabled: result.code === 0 } });
+  };
+
   handlers['pull-path'] = async (payload) => {
     const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const remote = String(payload.remotePath || '').trim(); if (!remote.startsWith('/')) return fail('请输入以 / 开头的完整手机路径。');
@@ -1116,17 +1475,121 @@ ${detail}`);
     return startSelectedMirror(payload, args, `投屏控制台（${bitrate}M / ${maxSize}px / ${fps}fps）`);
   };
   handlers['mirror-session-status'] = async () => ok('已读取投屏会话状态。', { data: { sessions: [...mirrorSessions.values()].map(mirrorSessionSnapshot) } });
+
+  /**
+   * V2.0.6：无线投屏「断不掉」的本机兜底清理。
+   *
+   * ★ 背景见 src/wireless_disconnect.js 头注释：在**别的电脑**上做过无线
+   *   投屏后，手机 adbd 一直停在「Wi-Fi 5555」模式；本程序内存表
+   *   mirrorSessions 里根本没有那次会话，旧 stop-mirror 到这里直接 fail，
+   *   等于什么都没断——这正是用户「断不掉」的直接原因之一。
+   *
+   * 只做两件在本机一定做得到的事：
+   *   1) 结束本程序登记的投屏会话；
+   *   2) taskkill 清掉残留 scrcpy.exe（含别的会话/上次崩溃留下的孤儿）。
+   *
+   * ★ 刻意**不在这里** `adb disconnect`：force-disconnect-wireless 要靠
+   *   当前还活着的无线连接把 `adb -s X usb` 发下去，先 disconnect 会让
+   *   治本命令发不出去。disconnect 由各调用方在合适的时机单独执行。
+   * 返回每一步的人话结果，绝不抛异常打断主流程。
+   */
+  async function cleanupWirelessProjection() {
+    const details = [];
+    let stopped = 0;
+    for (const session of mirrorSessions.values()) {
+      if (!['starting', 'running', 'stopping'].includes(session.state)) continue;
+      try {
+        if (session.child && session.child.kill()) {
+          session.state = 'exited';
+          session.endedAt = new Date().toISOString();
+          stopped += 1;
+        }
+      } catch { /* 进程可能已自行退出，忽略 */ }
+    }
+    details.push(`本程序投屏会话：已结束 ${stopped} 个。`);
+    try {
+      const killed = await runProcess('taskkill.exe', ['/IM', 'scrcpy.exe', '/F', '/T'], { timeoutMs: 15000 });
+      details.push(`残留投屏进程：${textOf(killed) || (killed.code === 0 ? '无残留 scrcpy 进程' : `清理结束（退出码 ${killed.code}）`)}`);
+    } catch (error) {
+      details.push(`残留投屏进程：清理跳过（${error.message}）`);
+    }
+    return details;
+  }
+
   handlers['stop-mirror'] = async (payload) => {
     const serial = serialName(payload);
     if (!serial) return fail('没有选择有效的投屏设备。', 2);
     const session = mirrorSessions.get(serial);
-    if (!session || !['starting', 'running', 'stopping'].includes(session.state)) return fail(`设备 ${serial} 没有正在运行的投屏会话。`, 2);
+    if (!session || !['starting', 'running', 'stopping'].includes(session.state)) {
+      // V2.0.6：别的电脑开的投屏，本程序内存表里没有会话。
+      // 旧版到这里直接 fail「没有正在运行的投屏会话」，什么都没断。
+      // 现在改成兜底清理：至少把本机残留进程与无线连接断掉，并指路治本动作。
+      const details = await cleanupWirelessProjection();
+      const disconnected = await adb(['disconnect']);
+      details.push(`无线连接：${textOf(disconnected) || 'adb disconnect 已执行'}`);
+      return ok(
+        `设备 ${serial} 在本程序里没有登记的投屏会话（可能是在别的电脑上开的）。\n已执行兜底清理：\n${details.map((d) => `· ${d}`).join('\n')}\n\n若仍断不掉，请点「强制断开无线投屏」把手机切回 USB 模式（治本）。`,
+        { data: { fallback: true } }
+      );
+    }
     session.state = 'stopping';
     if (!session.child.kill()) {
       session.state = 'running';
       return fail(`设备 ${serial} 的投屏进程停止失败。`);
     }
     return ok(`设备 ${serial} 的投屏会话已停止。`, { data: { session: mirrorSessionSnapshot(session) } });
+  };
+
+  /**
+   * V2.0.6：一键「强制断开无线投屏 / 恢复 USB」（治本）。
+   *
+   * 与「停止投屏」的区别：这个动作**不需要**手机先连着本电脑、也不需要
+   * 本程序有投屏会话。顺序经过实测推敲：
+   *   拿设备列表 → 清本机残留 → 对在线设备逐台 `adb -s X usb`
+   *   （`adb usb` 让手机 adbd 重启回 USB 监听，Wi-Fi 5555 随即关闭，
+   *    必须趁无线连接还活着发）→ 再 `adb disconnect` 清本机连接 → 复查。
+   *
+   * ★ 物理边界如实写：本机既没插 USB 也连不上手机 Wi-Fi 时，看不到任何
+   *   设备，`adb usb` 无处可发——这种情形只能由用户在手机端关无线调试
+   *   或重启手机，报告里会明说，绝不假装断成功。
+   */
+  handlers['force-disconnect-wireless'] = async () => {
+    const before = await adb(['devices', '-l']);
+    const devices = parseAdbDevices(before.stdout);
+    const plan = wirelessDisconnect.buildDisconnectPlan(devices);
+    const details = [
+      `执行前检测：${devices.length} 台 ADB 设备${plan.hasWireless ? `（无线设备 ${plan.wireless.length} 台：${plan.wireless.map((t) => t.serial).join('、')}）` : '，未发现无线设备'}。`
+    ];
+
+    // 1) 清本机残留（杀会话 + taskkill 孤儿），不影响无线连接本身。
+    const cleaned = await cleanupWirelessProjection();
+    details.push(...cleaned.map((d) => `· ${d}`));
+
+    // 2) 治本：趁连接还在，把每台在线设备的 adbd 切回 USB 模式。
+    if (plan.usbTargets.length) {
+      for (const serial of plan.usbTargets) {
+        const usb = await adb(['-s', serial, 'usb'], { timeoutMs: 15000 });
+        details.push(`· 切回 USB 模式 ${serial}：${textOf(usb) || (usb.code === 0 ? '已下发，手机 adbd 正在重启回 USB' : `失败（退出码 ${usb.code}）`)}`);
+      }
+    } else {
+      details.push('· 当前没有在线 ADB 设备，无法下发 adb usb。');
+    }
+
+    // 3) 治本命令发完后再断本机连接，顺序不能反。
+    const disconnected = await adb(['disconnect']);
+    details.push(`· 无线连接：${textOf(disconnected) || 'adb disconnect 已执行'}`);
+
+    // 4) 复查。
+    const after = await adb(['devices', '-l']);
+    const remaining = wirelessDisconnect.pickWirelessTargets(parseAdbDevices(after.stdout));
+    details.push(`复查：${remaining.hasWireless ? `仍有 ${remaining.wireless.length} 个无线条目（${remaining.wireless.map((t) => t.serial).join('、')}）` : '无线条目已清空'}。`);
+    details.push('');
+    details.push(`⚠ 物理边界：${plan.physicalLimit}`);
+    if (!plan.usbTargets.length) {
+      details.push('提示：若手机此前确实在别的电脑投过屏，请把手机用 USB 连到本电脑后再点一次本按钮，或直接在手机上关闭「无线调试」/重启手机。');
+    }
+
+    return ok(details.join('\n'), { data: { plan, remainingWireless: remaining.wireless } });
   };
   /**
    * 读取手机自己在 Wi-Fi 上的 IP。
@@ -1135,18 +1598,121 @@ ${detail}`);
    * 这里直接从 wlan0 取地址；取不到再退回默认路由的 src。
    */
   async function detectDeviceIp(payload) {
+    // V2.0.6 二次修复：旧版只试 wlan0 + ip route，且拿蜂窝 src 当 Wi-Fi IP。
+    // 现在按「wlan0 → 全接口列表 → ip route（只认 dev wlan*）」依次尝试，
+    // 全程只认 wlan* 上的 IPv4；手机走 5G（rmnet_dataX）时一条都不会命中，
+    // 于是按钮安全地停下来并精准提示「去连 Wi-Fi」。
+    lastIpProblem = ''; // 每次探测先清空，避免上一次的诊断串到本次
     const candidates = [
       ['shell', 'ip', '-f', 'inet', 'addr', 'show', 'wlan0'],
+      ['shell', 'ip', '-o', '-4', 'addr', 'show'],
       ['shell', 'ip', 'route']
     ];
+    let lastText = '';
     for (const args of candidates) {
       const result = await adbFor(payload, args, { timeoutMs: 15000 });
       const text = textOf(result);
-      const ipv4 = text.match(/inet\s+(\d{1,3}(?:\.\d{1,3}){3})/);
-      if (ipv4 && !ipv4[1].startsWith('127.')) return ipv4[1];
+      if (text) lastText = lastText ? `${lastText}\n${text}` : text;
+      const fromAddr = wirelessIp.pickWifiIp(text);
+      if (fromAddr) return fromAddr;
+      const fromRoute = wirelessIp.pickWifiIpFromRoute(text);
+      if (fromRoute) return fromRoute;
     }
+    // 记下诊断线索，供 wireless-enable-port 生成「缺什么就说缺什么」的文案。
+    // 这个字段是纯内存短字符串，不进 IPC、不落盘、不影响其它 handler。
+    lastIpProblem = wirelessIp.describeIpProblem(lastText);
     return '';
   }
+
+  /**
+   * 「开启无线投屏（打开 5555 端口）」—— 与 force-disconnect-wireless 配成一开一关。
+   *
+   * 用户问：「是不是必须先有线插电脑、把 5555 端口打开，才能无线连接？」—— 是的。
+   * `adb tcpip 5555` 这条命令本身要通过「已经连通的 adb」下发，第一次只能靠 USB。
+   * 执行后**手机里的 adbd 重启并监听 Wi-Fi 5555 端口**，USB 那条会短暂掉线，
+   * 但端口已经开了，电脑就能 `adb connect 手机IP:5555` 接管投屏。这个开关会
+   * 一直保持，直到 `adb usb`（本程序的「强制断开无线投屏」）或重启手机 —— 这
+   * 正是之前「在别的电脑投过就断不掉」的根因，所以这一次特意配一个「关」按钮。
+   *
+   * 本动作把整套流程做成一个按钮（不弹表单，IP 自动读、端口固定 5555）：
+   *   1) 要求先选中一台在线真机（USB）——没有 USB 就没有下发 tcpip 的通道；
+   *   2) 读手机自己的 Wi-Fi IP（detectDeviceIp），失败给人话指引；
+   *   3) adb -s <usb serial> tcpip 5555 —— 打开端口；
+   *   4) 等 adbd 重启（waitForAdbd，与 wireless-adb 同一套退避轮询）；
+   *   5) adb connect <ip>:5555 —— 本机接管；
+   *   6) 记住档案；成功文案明确写「端口已开、可拔线、别的电脑也能连」，
+   *      并提醒用「强制断开无线投屏」收尾。
+   *
+   * 刻意不自动起 scrcpy：投屏由「一键无线投屏」负责，职责单一、零回归。
+   * 端口已开但本机没连上时也不谎报失败——端口那一步确实生效了。
+   */
+  handlers['wireless-enable-port'] = async (payload) => {
+    const usbSerial = serialName(payload);
+    const port = 5555;
+
+    // 已经在无线设备上再点一次没意义（无线身份也发不出 tcpip）。
+    // 这是纯判定，放在设备守卫之前：既省一次 adb devices 往返，也避免
+    // 「无线条目恰好掉线」时被守卫误报成「未检测到所选设备」。
+    if (wirelessDisconnect.isWirelessSerial(usbSerial)) {
+      return fail('当前选中的已经是无线设备（' + usbSerial + '），5555 端口本来就是开的。\n若要收尾，请点「强制断开无线投屏」把手机切回 USB 模式。');
+    }
+
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+
+    const deviceIp = await detectDeviceIp(payload);
+    if (!deviceIp) {
+      // USB 守卫已经放行，说明 USB 是连好的 —— 绝不能再叫用户「先插 USB 线」。
+      // 真正缺的是「手机连上 Wi-Fi」：没连 Wi-Fi 就开 5555，adbd 重启后
+      // 手机既丢 USB 又没无线，反而失联。所以停下来，但精准说清缺什么。
+      return fail(
+        '未能读取到手机的 Wi-Fi 地址，因此没有打开 5555 端口（这样最安全）。\n\n'
+        + '· USB 已连接并授权 ✅（设备就在列表里），这一步没问题。\n'
+        + '· 缺的是：' + (lastIpProblem || '手机还没连上 Wi-Fi。') + '\n\n'
+        + '下一步：在手机上连一个 Wi-Fi（要和这台电脑同一个路由器/网段），'
+        + '然后回到本软件再点一次「开启无线投屏（打开 5555 端口）」。\n'
+        + '· 第一次必须插着 USB，因为 adb tcpip 5555 要靠已连通的 USB 下发；'
+        + '端口打开后就可以拔线了。\n'
+        + '· 若暂时没有 Wi-Fi，也可用 Android 11+ 的「无线调试配对」（按钮「无线配对」），'
+        + '那条路不依赖固定 5555 端口。'
+      );
+    }
+    const endpoint = parseWirelessEndpoint(deviceIp, port);
+
+    const out = [];
+    // 1) 打开端口
+    const tcpip = await adbFor(payload, ['tcpip', String(port)], { log: sendLog });
+    if (tcpip.code !== 0) return tcpip;
+    out.push(`· 已下发 adb -s ${usbSerial} tcpip ${port}：手机 adbd 正在重启并监听 Wi-Fi ${port} 端口。`);
+
+    // 2) 等 adbd 回来（与 wireless-adb 完全同一套逻辑）
+    await waitForAdbd(payload, ctx.wirelessAdbdTimeoutMs);
+
+    // 3) 本机接管（connect 失败不否定「端口已打开」这个事实，如实分两行写）
+    const connected = await adb(['connect', endpoint.serial], { timeoutMs: 30000, log: sendLog });
+    const connectText = textOf(connected);
+    const connectOk = connected.code === 0 && !/failed|cannot|refused|unable/i.test(connectText);
+
+    // 4) 记住档案（IP 已探明，即便这次没连上也值得记住，下次能自动填）
+    profiles = wirelessProfile.rememberDevice(profiles, {
+      serial: usbSerial, host: deviceIp, port,
+      quality: payload.quality || wirelessProfile.DEFAULT_PRESET
+    }, new Date().toISOString());
+    persistProfiles();
+
+    if (connectOk) {
+      out.push(`· 本机已连接 ${endpoint.serial}。`);
+    } else {
+      out.push(`· 本机连接 ${endpoint.serial} 未成功：${connectText || '无回显'}（端口打开本身已生效）。`);
+      out.push('  可点「连接状态」复查，或稍后点「一键无线投屏 / 断线重连」。');
+    }
+    out.push('');
+    out.push(`✅ 无线投屏已就绪：手机 Wi-Fi 地址 ${deviceIp}，端口 ${port} 已打开。`);
+    out.push('现在可以拔掉 USB 线，用「一键无线投屏」投屏；同网段其它电脑也能连。');
+    out.push('');
+    out.push('⚠ 这个开关会一直保持（这正是之前「在别的电脑投过就断不掉」的原因）。');
+    out.push('用完请点「强制断开无线投屏 / 恢复 USB」，或手机端关「无线调试」/重启手机。');
+    return ok(out.join('\n'), { data: { deviceIp, port, endpoint, connected: connectOk } });
+  };
 
   handlers['wireless-adb'] = async (payload) => {
     const guard = await requireSelectedAdb(payload); if (guard) return guard;
@@ -1157,15 +1723,14 @@ ${detail}`);
     // 提前查出来直接告诉用户，比让他等 30 秒超时有用得多。
     const deviceIp = await detectDeviceIp(payload);
     if (deviceIp && deviceIp !== endpoint.host) {
-      sendLog(`[无线调试] 提示：手机当前 Wi-Fi 地址是 ${deviceIp}，与填写的 ${endpoint.host} 不一致，连接可能失败。\n`);
+      sendLog('[无线调试] 提示：手机当前 Wi-Fi 地址是 ' + deviceIp + '，与填写的 ' + endpoint.host + ' 不一致，连接可能失败。\n');
     }
 
     const tcpip = await adbFor(payload, ['tcpip', String(endpoint.port)], { log: sendLog });
     if (tcpip.code !== 0) return tcpip;
 
-    // tcpip 之后设备会重启 adbd，需要等它重新上线再连。
-    // 固定 1.2 秒太短，容易 connect 到一个还没起来的端口。
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    // V2.0 W4：不再固定等 2 秒，按设备实际重启速度自适应等待。
+    await waitForAdbd(payload, ctx.wirelessAdbdTimeoutMs);
 
     const connected = await adb(['connect', endpoint.serial], { timeoutMs: 30000, log: sendLog });
     if (connected.code !== 0) return connected;
@@ -1174,16 +1739,28 @@ ${detail}`);
     // adb connect 有个坑：连不上时退出码仍是 0，只在输出里写 failed。
     // 必须查输出，否则会把失败报成成功。
     if (/failed|cannot|refused|unable/i.test(text)) {
-      return fail(`无线调试连接失败：${text}\n\n请确认：\n  · 手机与电脑在同一个 Wi-Fi 下\n  · 手机端"无线调试"开关已打开\n  · 首次连接需要在手机上允许该电脑调试`);
+      const hint = wirelessProfile.classifyWirelessFailure({ text, deviceIp, endpointHost: endpoint.host });
+      return fail('无线调试连接失败：' + text
+        + '\n\n' + hint.message
+        + '\n下一步：' + hint.actionLabel
+        + '\n\n请确认：\n  · 手机与电脑在同一个 Wi-Fi 下\n  · 手机端"无线调试"开关已打开\n  · 首次连接需要在手机上允许该电脑调试');
     }
 
     // 真正验证设备已在线，而不是只看 connect 的那行回显
     const devices = await adb(['devices']);
     const online = lines(devices.stdout).some((line) => line.startsWith(endpoint.serial) && /\sdevice\b/.test(line));
     if (!online) {
-      return fail(`已发送连接请求，但设备 ${endpoint.serial} 未出现在设备列表中。\n请确认手机已开启"无线调试"并允许本机调试授权。`);
+      return fail('已发送连接请求，但设备 ' + endpoint.serial + ' 未出现在设备列表中。\n请确认手机已开启"无线调试"并允许本机调试授权。');
     }
-    return ok(`无线调试已连接：${endpoint.serial}${deviceIp ? `\n手机 Wi-Fi 地址：${deviceIp}` : ''}`);
+    // V2.0 W1：按 USB 序列号记住这次成功连接，下次打开自动填好 IP。
+    profiles = wirelessProfile.rememberDevice(profiles, {
+      serial: serialName(payload) || endpoint.serial,
+      host: endpoint.host,
+      port: endpoint.port,
+      quality: payload.quality || wirelessProfile.DEFAULT_PRESET
+    }, new Date().toISOString());
+    persistProfiles();
+    return ok('无线调试已连接：' + endpoint.serial + (deviceIp ? '\n手机 Wi-Fi 地址：' + deviceIp : ''));
   };
   handlers['wireless-pair'] = async (payload) => {
     const request = parseWirelessPairingRequest(payload);
@@ -1199,13 +1776,29 @@ ${detail}`);
     const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const selectedSerial = serialName(payload);
     let mirrorSerial = selectedSerial;
-    if (String(payload.host || '').trim()) {
-      const endpoint = parseWirelessEndpoint(payload.host, payload.port);
+    const alreadyWireless = /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(selectedSerial);
+    let host = String(payload.host || '').trim();
+    let port = payload.port;
+
+    // V2.0 W3：IP 留空且当前不是无线设备时自动补全 —— 先查本机档案，再读手机自己的 Wi-Fi 地址。
+    // 已经是无线 serial 时保持旧版路径（直接投屏，不重新连接），零回归。
+    if (!host && !alreadyWireless) {
+      const remembered = wirelessProfile.findDevice(profiles, selectedSerial);
+      const detected = remembered?.host || await detectDeviceIp(payload);
+      if (!detected) {
+        return fail('未能自动取得手机 Wi-Fi 地址。\n\n前提：adb tcpip 通常需要先用 USB 连一次手机；Android 11+ 也可走"无线调试配对"，无 Root 同样可用。\n下一步：点「无线配对」建立连接，或点「无线 ADB / 投屏」手动填写 IP。');
+      }
+      host = detected;
+      port = remembered?.port || port || 5555;
+    }
+
+    if (String(host).trim()) {
+      const endpoint = parseWirelessEndpoint(host, port);
       if (!endpoint) return fail('请输入有效的手机 IPv4 地址和端口。');
-      const connected = await handlers['wireless-adb'](payload);
+      const connected = await handlers['wireless-adb']({ ...payload, host, port });
       if (connected.code !== 0) return connected;
       mirrorSerial = endpoint.serial;
-    } else if (!/^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(selectedSerial)) {
+    } else if (!alreadyWireless) {
       return fail('无线投屏需要手机 IP 和端口，或已连接的无线 ADB 设备。\n可在上方点"无线 ADB / 投屏"，程序会自动读取手机 IP。');
     }
 
@@ -1217,7 +1810,106 @@ ${detail}`);
       '--max-fps=30',          // 帧率封顶，换流畅度
       '--print-fps'            // 输出实时帧率，便于判断链路质量
     ];
+    // V2.0 W5：用户显式选了画质档才覆盖；不传时上面这组逐字保持旧版，零回归。
+    if (wirelessProfile.isCustomQuality(payload.quality)) {
+      wirelessArgs.splice(0, wirelessArgs.length, ...wirelessProfile.buildScrcpyArgs(payload.quality));
+    }
     return scrcpy(wirelessArgs, '无线投屏', mirrorSerial);
+  };
+  // ---- V2.0 无线工作台 ----------------------------------------------------
+  /** W3：真·一键。不弹任何表单，自动取 IP → 连接 → 投屏，委托给 wireless-mirror 只连一次。 */
+  handlers['wireless-onekey'] = async (payload) => {
+    const remembered = wirelessProfile.findDevice(profiles, serialName(payload));
+    const deviceIp = await detectDeviceIp(payload);
+    const host = remembered?.host || deviceIp || String(payload.host || '').trim();
+    if (!host) {
+      return fail('未能自动取得手机 Wi-Fi 地址。\n\n前提：adb tcpip 通常需要先用 USB 连一次手机；Android 11+ 可走"无线调试配对"，无 Root 同样可用。\n下一步：点「无线配对」建立连接，或先用 USB 连一次再点本按钮。');
+    }
+    return handlers['wireless-mirror']({
+      ...payload,
+      host,
+      port: remembered?.port || 5555,
+      quality: payload.quality || remembered?.quality
+    });
+  };
+
+  /** W2：自动发现。只汇总「手机自己报的 IP」+「本机 ARP 缓存里同网段邻居」，不联网、不发包。 */
+  handlers['wireless-discover'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const deviceIp = await detectDeviceIp(payload);
+    const arpText = await readLocalArp();
+    const candidates = wirelessProfile.parseArpCandidates(arpText, deviceIp);
+    const remembered = wirelessProfile.findDevice(profiles, serialName(payload));
+    const report = [
+      '无线设备自动发现（仅本机/局域网只读信息，不联网）',
+      '手机 Wi-Fi 地址：' + (deviceIp || '未检测到（请确认手机已连 Wi-Fi 且 USB 调试已授权）'),
+      '本机 ARP 同网段候选：' + (candidates.length ? candidates.join('、') : '无'),
+      '已记住的档案：' + (remembered ? wirelessProfile.describeProfile(remembered) : '无'),
+      '',
+      '前提：adb tcpip 通常需要先 USB 连一次；Android 11+ 可用「无线配对」做到全程不插线；无 Root 也能用。'
+    ].join('\n');
+    return ok(report, { data: { deviceIp, candidates, profiles: profiles.devices } });
+  };
+
+  /** W1：列出本地设备档案（界面据此渲染卡片）。 */
+  handlers['wireless-profiles'] = async () => ok(
+    profiles.devices.length
+      ? '已记住 ' + profiles.devices.length + ' 台设备的无线连接。'
+      : '本机还没有无线连接档案。成功连接一次后会自动记住。',
+    { data: { profiles: profiles.devices.map((item) => ({ ...item, summary: wirelessProfile.describeProfile(item) })) } }
+  );
+
+  /** W1：删除一条档案。 */
+  handlers['wireless-profile-forget'] = async (payload) => {
+    const serial = String(payload.serial || payload.profileSerial || '').trim();
+    if (!serial) return fail('请指定要删除的设备序列号。');
+    profiles = wirelessProfile.forgetDevice(profiles, serial);
+    persistProfiles();
+    return ok('已删除设备档案：' + serial, { data: { profiles: profiles.devices } });
+  };
+
+  /**
+   * W6：断线自愈。有限次数、带退避、可取消、不刷屏。
+   * 用户点「停止投屏」把会话标成 stopping 后，下一轮循环会立即中止。
+   * W9：复用 wireless-adb / wireless-mirror / mirrorSessions，不另起一套启动逻辑。
+   */
+  handlers['wireless-reconnect'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const serial = serialName(payload);
+    const remembered = wirelessProfile.findDevice(profiles, serial);
+    if (!remembered) return fail('本机没有这台设备的无线档案，请先成功连接一次无线投屏。');
+    for (let attempt = 0; attempt < wirelessProfile.MAX_RECONNECT; attempt += 1) {
+      const live = mirrorSessions.get(serial);
+      if (live && live.state === 'stopping') return ok('已取消自动重连。');
+      const connected = await handlers['wireless-adb']({ ...payload, host: remembered.host, port: remembered.port });
+      if (connected.code === 0) {
+        return handlers['wireless-mirror']({ ...payload, host: remembered.host, port: remembered.port, quality: remembered.quality });
+      }
+      if (attempt < wirelessProfile.MAX_RECONNECT - 1) {
+        await reconnectSleep(wirelessProfile.backoffDelay(attempt));
+      }
+    }
+    return fail('自动重连 ' + wirelessProfile.MAX_RECONNECT + ' 次仍未成功，请点「无线配对」重新建立连接。');
+  };
+
+  /** W7/W8：综合状态 + USB/无线切换提示 + 前提说明。 */
+  handlers['wireless-status'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const sessions = [...mirrorSessions.values()].map(mirrorSessionSnapshot);
+    const wirelessSession = sessions.find((item) => /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(item.serial));
+    const remembered = wirelessProfile.findDevice(profiles, serialName(payload));
+    const report = [
+      '无线工作台状态',
+      '连接方式：' + (wirelessSession ? '无线（' + wirelessSession.serial + '）' : '当前为 USB 或未投屏'),
+      '投屏会话：' + (sessions.length ? sessions.map((s) => s.serial + ' / ' + s.state).join('、') : '无'),
+      '已记住档案：' + (remembered ? wirelessProfile.describeProfile(remembered) : '无'),
+      '',
+      wirelessSession
+        ? '提示：插上 USB 线后延迟更低，可点「有线投屏」切换；USB 断开后可点「断线重连」续到无线。'
+        : '提示：点「一键无线投屏」可不插线起投（Android 11+ 需先在「无线配对」完成一次配对）。',
+      '前提：adb tcpip 通常需要先 USB 连一次；无 Root 也能用；所有发现与档案都在本机，不联网。'
+    ].join('\n');
+    return ok(report, { data: { profiles: profiles.devices, sessions, transport: wirelessSession ? 'wireless' : 'usb' } });
   };
   handlers['start-freecontrol'] = async () => openChecked(path.join(getResourceRoot(), 'bundled-tools', 'FreeControl.exe'), 'FreeControl');
   handlers['install-bundled-adb-driver'] = async () => openChecked(path.join(getResourceRoot(), 'bundled-tools', '安装ADB驱动.exe'), '内置 ADB 驱动');
@@ -1271,9 +1963,9 @@ ${detail}`);
     const slot = payload.slot === 'b' ? 'b' : 'a';
     return fastboot(['set_active', slot], { log: sendLog });
   };
-  handlers['reboot-fastbootd'] = async () => {
-    const status = await getStatus();
-    if (status.mode === '系统模式') return adb(['reboot', 'fastboot'], { log: sendLog });
+  handlers['reboot-fastbootd'] = async (payload) => {
+    const status = await getStatus(serialName(payload));
+    if (status.mode === '系统模式') return adbFor(payload, ['reboot', 'fastboot'], { log: sendLog });
     if (status.mode === 'Fastboot') return fastboot(['reboot', 'fastboot'], { log: sendLog });
     return fail('需要 ADB 或 Fastboot 设备才能进入 FastbootD。', 2);
   };
@@ -1301,75 +1993,223 @@ ${detail}`);
     if (devices.code !== 0) return fail(`ADB 服务已启动，但设备查询失败。\n${textOf(devices)}`);
     return ok(`ADB 服务已重新绑定默认端口 5037。\n\n${textOf(started)}\n${textOf(devices)}`);
   };
-  handlers['diagnose-baseband'] = async () => wirelessReport('基带与信号诊断');
-  handlers['diagnose-wireless-stack'] = async () => wirelessReport('无线与基带深度检测');
-  handlers['fix-wifi-after-flash'] = async () => {
-    const guard = await requireAdb(); if (guard) return guard;
-    const before = textOf(await adb(['shell', 'cmd', 'wifi', 'status']));
-    await adb(['shell', 'svc', 'wifi', 'disable']);
+  handlers['diagnose-baseband'] = async (payload) => wirelessReport('基带与信号诊断', payload);
+  handlers['diagnose-wireless-stack'] = async (payload) => wirelessReport('无线与基带深度检测', payload);
+  handlers['fix-wifi-after-flash'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const before = textOf(await adbFor(payload, ['shell', 'cmd', 'wifi', 'status']));
+    await adbFor(payload, ['shell', 'svc', 'wifi', 'disable']);
     await new Promise((resolve) => setTimeout(resolve, 1500));
-    await adb(['shell', 'svc', 'wifi', 'enable']);
+    await adbFor(payload, ['shell', 'svc', 'wifi', 'enable']);
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const scan = await adb(['shell', 'cmd', 'wifi', 'start-scan']);
-    const after = await adb(['shell', 'cmd', 'wifi', 'status']);
-    const networks = await adb(['shell', 'cmd', 'wifi', 'list-scan-results']);
+    const scan = await adbFor(payload, ['shell', 'cmd', 'wifi', 'start-scan']);
+    const after = await adbFor(payload, ['shell', 'cmd', 'wifi', 'status']);
+    const networks = await adbFor(payload, ['shell', 'cmd', 'wifi', 'list-scan-results']);
     return ok(`修复前：\n${before}\n\n扫描命令：\n${textOf(scan)}\n\n修复后：\n${textOf(after)}\n\n热点：\n${textOf(networks).slice(0, 8000)}`);
   };
-  handlers['fix-bluetooth-soft'] = async () => {
-    const guard = await requireAdb(); if (guard) return guard;
-    const before = await adb(['shell', 'dumpsys', 'bluetooth_manager']);
-    await adb(['shell', 'cmd', 'bluetooth_manager', 'disable']);
+  handlers['fix-bluetooth-soft'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
+    const before = await adbFor(payload, ['shell', 'dumpsys', 'bluetooth_manager']);
+    await adbFor(payload, ['shell', 'cmd', 'bluetooth_manager', 'disable']);
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    await adb(['shell', 'cmd', 'bluetooth_manager', 'enable']);
+    await adbFor(payload, ['shell', 'cmd', 'bluetooth_manager', 'enable']);
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    const after = await adb(['shell', 'dumpsys', 'bluetooth_manager']);
+    const after = await adbFor(payload, ['shell', 'dumpsys', 'bluetooth_manager']);
     return ok(`修复前：\n${textOf(before).slice(0, 5000)}\n\n修复后：\n${textOf(after).slice(0, 5000)}`);
   };
-  handlers['fix-voice-call-audio'] = async () => {
-    const guard = await requireAdb(); if (guard) return guard;
+  handlers['fix-voice-call-audio'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const packages = ['com.tencent.mm', 'com.openai.chatgpt'];
     const details = [];
     for (const pkg of packages) {
       for (const op of ['WAKE_LOCK', 'RUN_IN_BACKGROUND', 'RUN_ANY_IN_BACKGROUND', 'START_FOREGROUND', 'RECORD_AUDIO']) {
-        details.push(`${pkg} ${op}: ${textOf(await adb(['shell', 'cmd', 'appops', 'set', '--user', '0', pkg, op, 'allow'])) || 'OK'}`);
+        details.push(`${pkg} ${op}: ${textOf(await adbFor(payload, ['shell', 'cmd', 'appops', 'set', '--user', '0', pkg, op, 'allow'])) || 'OK'}`);
       }
-      await adb(['shell', 'cmd', 'deviceidle', 'whitelist', `+${pkg}`]);
+      await adbFor(payload, ['shell', 'cmd', 'deviceidle', 'whitelist', `+${pkg}`]);
     }
-    for (const [stream, level] of [['0', '6'], ['3', '15'], ['6', '15'], ['10', '15']]) await adb(['shell', 'cmd', 'media_session', 'volume', '--stream', stream, '--set', level]);
-    const audio = await adb(['shell', 'dumpsys', 'audio']);
+    for (const [stream, level] of [['0', '6'], ['3', '15'], ['6', '15'], ['10', '15']]) await adbFor(payload, ['shell', 'cmd', 'media_session', 'volume', '--stream', stream, '--set', level]);
+    const audio = await adbFor(payload, ['shell', 'dumpsys', 'audio']);
     return ok(`${details.join('\n')}\n\n音频状态：\n${textOf(audio).slice(0, 10000)}`);
   };
-  handlers['fix-tiktok-network'] = async () => {
-    const guard = await requireAdb(); if (guard) return guard;
+  handlers['fix-tiktok-network'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const candidates = ['com.ss.android.ugc.trill', 'com.ss.android.ugc.aweme', 'com.zhiliaoapp.musically'];
     const installed = [];
-    for (const pkg of candidates) if (lines((await adb(['shell', 'pm', 'path', pkg])).stdout).length) installed.push(pkg);
+    for (const pkg of candidates) if (lines((await adbFor(payload, ['shell', 'pm', 'path', pkg])).stdout).length) installed.push(pkg);
     if (!installed.length) return fail('主用户中未检测到 TikTok 或抖音。');
     const details = [];
     for (const pkg of installed) {
-      const dump = textOf(await adb(['shell', 'dumpsys', 'package', pkg]));
+      const dump = textOf(await adbFor(payload, ['shell', 'dumpsys', 'package', pkg]));
       const uid = dump.match(/userId=(\d+)/)?.[1] || dump.match(/appId=(\d+)/)?.[1] || '';
       for (const args of [
         ['pm', 'unsuspend', '--user', '0', pkg], ['pm', 'enable', '--user', '0', pkg],
         ['cmd', 'appops', 'set', '--user', '0', pkg, 'RUN_IN_BACKGROUND', 'allow'],
         ['cmd', 'appops', 'set', '--user', '0', pkg, 'RUN_ANY_IN_BACKGROUND', 'allow'],
         ['cmd', 'deviceidle', 'whitelist', `+${pkg}`]
-      ]) details.push(`${pkg}: ${textOf(await adb(['shell', ...args])) || 'OK'}`);
-      if (uid) await adb(['shell', 'cmd', 'netpolicy', 'add', 'restrict-background-whitelist', uid]);
-      await adb(['shell', 'am', 'force-stop', pkg]);
-      details.push(textOf(await adb(['shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'])));
+      ]) details.push(`${pkg}: ${textOf(await adbFor(payload, ['shell', ...args])) || 'OK'}`);
+      if (uid) await adbFor(payload, ['shell', 'cmd', 'netpolicy', 'add', 'restrict-background-whitelist', uid]);
+      await adbFor(payload, ['shell', 'am', 'force-stop', pkg]);
+      details.push(textOf(await adbFor(payload, ['shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'])));
     }
     return ok(details.join('\n'));
   };
 
-  handlers['install-users-manager'] = async () => installFiles([path.join(getResourceRoot(), 'bundled-tools', 'UsersManager_1.6.apk')].filter(fs.existsSync), '用户管理器');
-  handlers['install-aiwanji-toolbox'] = async () => installFiles([path.join(getResourceRoot(), 'bundled-tools', '爱玩机工具箱_S-22.0.9.7.apk')].filter(fs.existsSync), '爱玩机工具箱');
-  handlers['install-lenovo-deep-test'] = async () => installFiles([path.join(getResourceRoot(), 'bundled-tools', '深度测试.apk')].filter(fs.existsSync), '联想深度测试');
-  handlers['install-clone-tools'] = async () => installFiles([
+  handlers['install-users-manager'] = async (payload) => installFiles([path.join(getResourceRoot(), 'bundled-tools', 'UsersManager_1.6.apk')].filter(fs.existsSync), '用户管理器', payload);
+  handlers['install-aiwanji-toolbox'] = async (payload) => installFiles([path.join(getResourceRoot(), 'bundled-tools', '爱玩机工具箱_S-22.0.9.7.apk')].filter(fs.existsSync), '爱玩机工具箱', payload);
+  handlers['install-lenovo-deep-test'] = async (payload) => installFiles([path.join(getResourceRoot(), 'bundled-tools', '深度测试.apk')].filter(fs.existsSync), '联想深度测试', payload);
+  handlers['install-clone-tools'] = async (payload) => installFiles([
     path.join(getResourceRoot(), 'bundled-tools', 'UsersManager_1.6.apk'),
     path.join(getResourceRoot(), 'bundled-tools', '爱玩机工具箱_S-22.0.9.7.apk')
-  ].filter(fs.existsSync), '分身工具');
+  ].filter(fs.existsSync), '分身工具', payload);
   handlers['install-lenovo-9008-driver'] = async () => openChecked(path.join(getResourceRoot(), 'bundled-tools', '9008_LenovoUsbDriver_autorun_1.0.18.exe'), '联想 9008 驱动');
+
+  /**
+   * Fastboot 驱动诊断 —— 只读，不碰设备。
+   *
+   * 回答三个问题：手机到底在不在 Fastboot？驱动绑得对不对？该修哪一步？
+   * 全程只跑 `fastboot devices` 与 PowerShell 查 PnP，无任何写操作。
+   */
+  handlers['fastboot-driver-diagnose'] = async () => {
+    const fastbootOut = await fastboot(['devices', '-l'], { timeoutMs: 10000 });
+    const diagnosis = fastbootDriver.diagnoseFastbootOutput(`${fastbootOut.stdout}${fastbootOut.stderr}`);
+
+    const query = [
+      '$ErrorActionPreference = "SilentlyContinue"',
+      '$rows = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match "VID_22B8|VID_18D1" }',
+      'foreach ($d in $rows) {',
+      '  $svc = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "DEVPKEY_Device_Service").Data',
+      '  $code = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "DEVPKEY_Device_ProblemCode").Data',
+      '  $inf = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "DEVPKEY_Device_DriverInfPath").Data',
+      '  $desc = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName "DEVPKEY_Device_BusReportedDeviceDesc").Data',
+      '  "PNP|$($d.Status)|$($d.FriendlyName)|$($d.InstanceId)|$svc|$code|$inf|$desc"',
+      '}'
+    ].join('; ');
+    const pnp = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { timeoutMs: 20000 });
+
+    const devices = [];
+    for (const line of String(pnp.stdout || '').split(/\r?\n/)) {
+      if (!line.startsWith('PNP|')) continue;
+      const [, status, friendlyName, instanceId, service, problemCode, infPath, busDesc] = line.split('|');
+      devices.push({
+        status,
+        friendlyName,
+        instanceId,
+        service,
+        problemCode: Number(problemCode || 0),
+        infPath,
+        busReportedDesc: busDesc,
+        ...fastbootDriver.evaluateDriverBinding({ service, problemCode, infPath, friendlyName })
+      });
+    }
+
+    const plan = fastbootDriver.buildFixPlan({ present: devices.length > 0, driver: devices[0] || {} });
+
+    const lines = [
+      '【Fastboot 驱动诊断】',
+      '',
+      `fastboot devices 判定：${diagnosis.kind === 'ok' ? '正常 ✅' : diagnosis.kind === 'empty' ? '没有看到 Fastboot 设备（可能不在 Fastboot 或未插线）' : '异常 ❌'}`,
+      diagnosis.serials.length ? `可见设备：${diagnosis.serials.join('、')}` : '',
+      diagnosis.questionMarks ? `问号序列号：${diagnosis.questionMarks} 个（驱动能枚举但读不出数据）` : '',
+      diagnosis.messages.length ? `fastboot 报错：${diagnosis.messages.join('；')}` : '',
+      '',
+      devices.length ? `已枚举 USB 设备：${devices.length} 台` : '没有枚举到摩托/Google 的 USB 设备',
+      ...devices.map((d) => [
+        `  ・${d.friendlyName || '(无名称)'}｜${d.status}`,
+        `    实例：${d.instanceId}`,
+        `    驱动：${d.infPath || '?'}（服务 ${d.service || '?'}，错误码 ${d.problemCode}）`,
+        d.busReportedDesc ? `    设备自报：${d.busReportedDesc}` : '',
+        d.reasons.length ? `    判定：${d.reasons.join('；')}` : '    判定：驱动服务正常',
+        d.severity === 'info' ? '    说明：当前是 ADB 驱动，但它通常也能承担 fastboot 通信，先别急着换绑。' : ''
+      ].filter(Boolean).join('\n')),
+      '',
+      plan.length ? '建议修复步骤：' : '无需修复。',
+      ...plan.map((step, index) => `${index + 1}. ${step.title}${step.needsAdmin ? '（需要管理员）' : ''}\n   为什么：${step.why}`)
+    ].filter((line) => line !== undefined);
+
+    return ok(lines.join('\n'), {
+      data: { diagnosis, devices, plan, fastbootRaw: `${fastbootOut.stdout}${fastbootOut.stderr}` }
+    });
+  };
+
+  /**
+   * Fastboot 驱动修复 —— 一键执行 buildFixPlan 里那些非破坏性步骤。
+   *
+   * ★ 刻意**不自动换绑驱动**：实测自签 INF 会被 Windows 拒
+   *   （The third-party INF does not contain digital signature information），
+   *   而强行更新又会把能用的 WinUSB 弄坏（本轮就是这么把设备弄掉线的）。
+   * 所以这里只做「重新扫描 + 重启节点 + 把官方驱动入库」，
+   * 需要人工在设备管理器里指定的地方给出明确指引。
+   */
+  handlers['fastboot-driver-fix'] = async (payload = {}) => {
+    const steps = [];
+    const append = (text) => { steps.push(text); sendLog(`${text}\n`); };
+
+    append('【Fastboot 驱动修复】开始执行非破坏性步骤…');
+
+    // 1. 重新扫描硬件
+    const scan = await runProcess('pnputil.exe', ['/scan-devices'], { timeoutMs: 15000 });
+    append(`1) 重新扫描硬件：退出码 ${scan.code}${scan.code === 0 ? '（成功）' : ''}`);
+    if (scan.stdout) append(`   ${String(scan.stdout).trim()}`);
+
+    // 2. 找出目标设备并尝试重启节点
+    const query = [
+      '$ErrorActionPreference = "SilentlyContinue"',
+      'Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match "VID_22B8&PID_2E8|VID_18D1&PID_D" } |',
+      '  ForEach-Object { $_.InstanceId }'
+    ].join(' ');
+    const listed = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { timeoutMs: 15000 });
+    const instanceIds = String(listed.stdout || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+
+    if (!instanceIds.length) {
+      append('2) 没有找到处于 Fastboot 的摩托/Google 设备，跳过节点重启。');
+      append('   请确认：数据线插在主板后置 USB、手机确实在 bootloader 界面。');
+    } else {
+      for (const instanceId of instanceIds) {
+        const restart = await runProcess('pnputil.exe', ['/restart-device', instanceId], { timeoutMs: 20000 });
+        const okRestart = restart.code === 0;
+        append(`2) 重启设备节点 ${instanceId}：${okRestart ? '成功 ✅' : '失败 ⚠️'}`);
+        const text = `${restart.stdout || ''}${restart.stderr || ''}`.trim();
+        if (text) append(`   ${text.split(/\r?\n/).slice(0, 3).join(' / ')}`);
+        if (!okRestart && /not connected|设备未连接/i.test(text)) {
+          append('   ⇒ 设备已被别的进程占用或刚掉线。关掉其它 adb/fastboot 窗口后重试。');
+        }
+      }
+    }
+
+    // 3. 把官方驱动同步进驱动库（只入库，不绑定）
+    const driverDir = path.join(getResourceRoot(), 'drivers', 'google-usb-driver-r13');
+    const inf = path.join(driverDir, 'android_winusb.inf');
+    if (fs.existsSync(inf)) {
+      const addDriver = await runProcess('pnputil.exe', ['/add-driver', inf, '/install'], { timeoutMs: 60000 });
+      const alreadyThere = /already exists|已存在/i.test(`${addDriver.stdout}${addDriver.stderr}`);
+      append(`3) 官方驱动入库：${addDriver.code === 0 ? '成功 ✅' : alreadyThere ? '已存在（无需重复安装）' : `失败 ⚠️ 退出码 ${addDriver.code}`}`);
+      const out = String(addDriver.stdout || '').split(/\r?\n/).filter((l) => /oem\d+\.inf|成功|失败|exist/i.test(l));
+      if (out.length) append(`   ${out.slice(0, 3).join(' / ')}`);
+    } else {
+      append(`3) 跳过：内置驱动目录不存在（${driverDir}）`);
+    }
+
+    // 4. 复查
+    const recheck = await fastboot(['devices', '-l'], { timeoutMs: 10000 });
+    const recheckDiag = fastbootDriver.diagnoseFastbootOutput(`${recheck.stdout}${recheck.stderr}`);
+    append('');
+    append(`4) 复查 fastboot devices：${recheckDiag.kind === 'ok' ? `正常 ✅ 设备 ${recheckDiag.serials.join('、')}` : recheckDiag.kind === 'empty' ? '没有设备（可能已不在 Fastboot）' : `仍异常 ❌（${recheckDiag.messages.join('；') || '问号序列号'}）`}`);
+
+    if (recheckDiag.kind !== 'ok') {
+      append('');
+      append('若仍异常，请按下面三步人工处理（顺序不要颠倒）：');
+      append('  ① 拔掉数据线，换一个主板后置 USB 口重新插入；');
+      append('  ② 打开「设备管理器」→ 找到带黄色感叹号或名为 Android 的设备 → 右键「更新驱动程序」→「浏览我的电脑」→');
+      append(`     选择这个目录：${driverDir}`);
+      append('  ③ 回到本程序点「刷新状态」，左下角应出现「Fastboot」。');
+      append('');
+      append('⚠️ 注意：如果你的 Fastboot 设备当前显示为 "Android ADB Interface" 且 fastboot 能正常通信，');
+      append('   **不要**去换绑驱动 —— 实测这种绑定多数机型都能用，换绑反而会把设备弄掉线。');
+    }
+
+    return ok(steps.join('\n'), { data: { steps: steps.length, recheck: recheckDiag } });
+  };
+
 
   async function prepareQpst() {
     const archive = path.join(getResourceRoot(), 'bundled-tools', 'QPST.2.7.496.zip');
@@ -1429,9 +2269,9 @@ ${detail}`);
     fs.writeFileSync(path.join(dir, '备份报告.txt'), details.join('\n'), 'utf8'); await shell.openPath(dir);
     return details.some((line) => line.includes('已备份')) ? ok(details.join('\n')) : fail(details.join('\n'));
   };
-  handlers['bootlogo-diagnose'] = async () => {
-    const status = await getStatus(); const details = [`连接模式：${status.mode}`];
-    if (status.mode === '系统模式') details.push(textOf(await adb(['shell', 'su', '-c', shellArg('ls -l /dev/block/by-name 2>/dev/null | grep -Ei "logo|splash|boot"')], { timeoutMs: 10000 })));
+  handlers['bootlogo-diagnose'] = async (payload) => {
+    const status = await getStatus(serialName(payload)); const details = [`连接模式：${status.mode}`];
+    if (status.mode === '系统模式') details.push(textOf(await adbFor(payload, ['shell', 'su', '-c', shellArg('ls -l /dev/block/by-name 2>/dev/null | grep -Ei "logo|splash|boot"')], { timeoutMs: 10000 })));
     if (status.mode === 'Fastboot') details.push(textOf(await fastboot(['getvar', 'all'])));
     return ok(details.join('\n'));
   };
@@ -1461,14 +2301,14 @@ ${detail}`);
     return installBootZip(payload, latest.file);
   };
 
-  async function deviceScreenSize() {
-    const guard = await requireAdb(); if (guard) return { error: guard };
-    const size = textOf(await adb(['shell', 'wm', 'size'])); const match = size.match(/(?:Physical size|Override size):\s*(\d+)x(\d+)/i);
+  async function deviceScreenSize(payload = {}) {
+    const guard = await requireSelectedAdb(payload); if (guard) return { error: guard };
+    const size = textOf(await adbFor(payload, ['shell', 'wm', 'size'])); const match = size.match(/(?:Physical size|Override size):\s*(\d+)x(\d+)/i);
     return match ? { width: Number(match[1]), height: Number(match[2]) } : { width: 1080, height: 2400 };
   }
-  async function makeAnimationFromFrames(frameFiles, name) {
+  async function makeAnimationFromFrames(frameFiles, name, payload = {}) {
     if (!frameFiles.length) return fail('没有选择图片。');
-    const size = await deviceScreenSize(); if (size.error) return size.error;
+    const size = await deviceScreenSize(payload); if (size.error) return size.error;
     const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-gaoji-bootanim-')); const part = path.join(stage, 'part0'); fs.mkdirSync(part);
     frameFiles.forEach((file, index) => fs.copyFileSync(file, path.join(part, `${String(index).padStart(5, '0')}${path.extname(file).toLowerCase()}`)));
     fs.writeFileSync(path.join(stage, 'desc.txt'), `${size.width} ${size.height} 30\np 0 0 part0\n`, 'ascii');
@@ -1477,29 +2317,29 @@ ${detail}`);
     if (packed.code !== 0) return packed;
     return ok(`开机动画已制作：${target}\n帧数：${frameFiles.length}\n分辨率：${size.width}x${size.height}\nSHA256：${hashFile(target)}`);
   }
-  handlers['bootanim-image'] = async () => makeAnimationFromFrames(await chooseFiles({ title: '选择开机动画图片（按文件名排序）', filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }], multiple: true }), '图片开机动画');
-  handlers['bootanim-video'] = async () => {
+  handlers['bootanim-image'] = async (payload) => makeAnimationFromFrames(await chooseFiles({ title: '选择开机动画图片（按文件名排序）', filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }], multiple: true }), '图片开机动画', payload);
+  handlers['bootanim-video'] = async (payload) => {
     const files = await chooseFiles({ title: '选择视频', filters: [{ name: '视频', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm'] }] }); if (!files[0]) return fail('已取消。');
     const frameDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-gaoji-video-frames-'));
     const extracted = await runProcess('ffmpeg.exe', ['-i', files[0], '-vf', 'fps=30', path.join(frameDir, '%05d.png')], { cwd: frameDir, log: sendLog });
     if (extracted.code !== 0) return fail(`ffmpeg 提取视频帧失败。请确认电脑已安装 ffmpeg。\n${textOf(extracted)}`);
-    return makeAnimationFromFrames(walkFiles(frameDir, ['.png']).sort(), '视频开机动画');
+    return makeAnimationFromFrames(walkFiles(frameDir, ['.png']).sort(), '视频开机动画', payload);
   };
 
-  handlers['tea-clone-runtime-fix'] = async () => {
-    const guard = await requireAdb(); if (guard) return guard;
+  handlers['tea-clone-runtime-fix'] = async (payload) => {
+    const guard = await requireSelectedAdb(payload); if (guard) return guard;
     const packages = ['com.xt00ls.tea.seed', 'com.xt00ls.tea.green', 'com.xt00ls.tea.leaf', 'com.xt00ls.tea.congou', 'com.xt00ls.tea.xsound', 'com.xt00ls.tea.transcoder'];
     const details = [];
     for (const pkg of packages) {
-      await adb(['shell', 'pm', 'enable', '--user', '0', pkg]);
-      await adb(['shell', 'pm', 'unsuspend', '--user', '0', pkg]);
-      await adb(['shell', 'cmd', 'deviceidle', 'whitelist', `+${pkg}`]);
+      await adbFor(payload, ['shell', 'pm', 'enable', '--user', '0', pkg]);
+      await adbFor(payload, ['shell', 'pm', 'unsuspend', '--user', '0', pkg]);
+      await adbFor(payload, ['shell', 'cmd', 'deviceidle', 'whitelist', `+${pkg}`]);
       details.push(`${pkg}：已执行启用、解除暂停和省电白名单。`);
     }
-    const users = await adb(['shell', 'pm', 'list', 'users']);
+    const users = await adbFor(payload, ['shell', 'pm', 'list', 'users']);
     return ok(`${details.join('\n')}\n\n用户空间：\n${textOf(users)}`);
   };
-  handlers['rescue-diagnose'] = async () => diagnosticReport('救砖路径分析', true);
+  handlers['rescue-diagnose'] = async (payload) => diagnosticReport('救砖路径分析', true, payload);
   handlers['flash-compatibility-gate'] = async () => {
     const firmware = getSelectedFirmware(); if (!firmware?.xmlPath) return fail('请先在固件刷机页面选择刷机包。');
     const status = await getStatus();
@@ -1509,7 +2349,85 @@ ${detail}`);
   handlers['preview-flash'] = async () => ({ code: 0, stdout: '已切换到固件刷机页面，请点击“解析命令”查看完整写入序列。', stderr: '', navigate: 'firmware' });
   handlers['resume-flash'] = async () => ({ code: 0, stdout: '已恢复到固件刷机页面。重新解析命令后，程序会从头执行并在首个失败步骤停止；不会盲目跳过失败命令。', stderr: '', navigate: 'firmware' });
 
+  /**
+   * 扫描本地安装包并建索引。
+   * payload: { dirs?: string[], recursive?: boolean }
+   * 没传 dirs 就用默认三个目录；界面传入的目录也会先做存在性校验。
+   */
+  handlers['apk-library-scan'] = async (payload = {}) => {
+    const dirs = Array.isArray(payload.dirs) && payload.dirs.length
+      ? payload.dirs.filter((dir) => typeof dir === 'string' && dir && fs.existsSync(dir))
+      : defaultLibraryDirs();
+    if (!dirs.length) return fail('没有可扫描的目录（桌面 / 下载 / 输出目录都不存在）。');
+    const entries = apkLibrary.scanInstallers(dirs, {
+      maxFiles: 300,
+      recursive: payload.recursive === true
+    });
+    if (!entries.length) return ok(`扫描完成：${dirs.length} 个目录里没有找到 APK/APKS/APKM/XAPK。`, {
+      data: { entries: [], summary: apkLibrary.summarizeIndex([]), dirs }
+    });
+    const deviceVersions = await readDeviceVersions(payload);
+    // null = 没连上设备：整份索引标「版本未知」，绝不冒充「未安装」。
+    const index = deviceVersions === null
+      ? apkLibrary.markOffline(apkLibrary.buildIndex(entries, {}))
+      : apkLibrary.buildIndex(entries, deviceVersions);
+    const summary = apkLibrary.summarizeIndex(index);
+    const linesOut = index.map((entry) => `  ${entry.label} · ${apkLibrary.describeEntry(entry)}`);
+    const hint = deviceVersions === null ? '（未连接设备，无法比对手机版本；连上手机后重新扫描即可得到升级/降级结论）' : '';
+    return ok(
+      `安装包库：共 ${index.length} 个（可升级 ${summary.upgradable} / 同版本 ${summary.same} / 会降级 ${summary.downgrade} / 未安装 ${summary['not-installed']} / 版本未知 ${summary.unknown}）${hint}\n` +
+      `扫描目录：${dirs.join('、')}\n` +
+      `${linesOut.join('\n')}`,
+      { data: { entries: index, summary, dirs, deviceOnline: deviceVersions !== null } }
+    );
+  };
+
+  /**
+   * 从索引里选中的文件发起安装。
+   * ★ 复用 installFiles（内含 --user 0、分身快照、危险动作闸、真实报错回显），
+   *   绝不在这里自己拼 adb install。
+   * 安装前做一次预检：包名冲突 / 会降级（需要 -d 且签名一致）/ 读不到包名，
+   * 把结论回显给用户，但不擅自替用户决定——降级仍按原有安装路径走，
+   * 由 adb 给出 INSTALL_FAILED_VERSION_DOWNGRADE 的真实原因。
+   */
+  handlers['apk-library-install'] = async (payload = {}) => {
+    const files = Array.isArray(payload.files)
+      ? payload.files.filter((f) => typeof f === 'string' && f && fs.existsSync(f))
+      : [];
+    if (!files.length) return fail('没有选择要安装的安装包。');
+    const preflight = [];
+    for (const file of files) {
+      const meta = apkMeta.apkMetaFromFile(file);
+      if (!meta.packageName) preflight.push(`${path.basename(file)}：读不到包名，将按普通安装进行`);
+      else if (meta.versionCode) preflight.push(`${path.basename(file)}：${meta.packageName} · code ${meta.versionCode}`);
+    }
+    if (preflight.length) sendLog(`[安装包库预检] ${preflight.join('；')}\n`);
+    return installFiles(files, '安装包库安装', payload);
+  };
+
+  /**
+   * 追加一个自定义扫描目录：弹系统目录选择框（dialog 已在 ctx 注入），
+   * 主进程不擅自挑盘、不落盘、不联网。
+   * 界面拿到返回的路径后累积到自己的扫描目录列表，再传给 apk-library-scan。
+   */
+  handlers['apk-library-add-dir'] = async () => {
+    let selected;
+    try {
+      selected = await dialog.showOpenDialog(getMainWindow(), {
+        title: '选择要加入安装包库的文件夹',
+        properties: ['openDirectory']
+      });
+    } catch (error) {
+      return fail(`无法打开目录选择框：${error.message}`);
+    }
+    if (!selected || selected.canceled || !selected.filePaths?.length) {
+      return ok('已取消添加目录。', { data: { dir: '' } });
+    }
+    const dir = selected.filePaths[0];
+    return ok(`已加入扫描目录：${dir}`, { data: { dir } });
+  };
+
   return handlers;
 }
 
-module.exports = { ACTION_IDS, createActionHandlers, parseWirelessEndpoint, parseWirelessPairingRequest, shellArg };
+module.exports = { ACTION_IDS, createActionHandlers, parseWirelessEndpoint, parseWirelessPairingRequest, shellArg 

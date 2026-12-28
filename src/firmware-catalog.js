@@ -1,3 +1,4 @@
+};
 window.FIRMWARE_CATALOG = [
   { brand: 'Motorola', name: 'Moto Edge S Pro / S-PRO', model: 'XT2153-1', code: 'pstar_retcn', region: 'CMCC', url: 'https://mirrors-obs-1.lolinet.com/firmware/lenomola/2021/pstar_retcn/official/CMCC/' },
   { brand: 'Motorola', name: '摩托罗拉 Edge S30', model: 'XT2175', code: 'xpeng_retcn', region: 'RETCN', url: 'https://mirrors-obs-1.lolinet.com/firmware/lenomola/2021/xpeng_retcn/official/RETCN/' },
@@ -38,4 +39,3 @@ window.FIRMWARE_CATALOG = [
   { brand: 'Lenovo', name: '联想 Yoga Tab 2025', model: 'Yoga Tab 2025', code: 'Yoga_Tab_2025', region: 'CN', url: 'https://mirrors.lolinet.com/firmware/lenowow/2025/Yoga_Tab_2025/' },
   { brand: 'Lenovo', name: '联想 Tab P12 2023', model: 'Tab P12', code: 'Tab_P12_2023', region: 'CN', url: 'https://mirrors.lolinet.com/firmware/lenowow/2023/Tab_P12_2023/' },
   { brand: 'Lenovo', name: '联想 Tab P11 Pro 2nd Gen', model: 'Tab P11 Pro 2nd Gen', code: 'Tab_P11_Pro_2nd_Gen', region: 'CN', url: 'https://mirrors.lolinet.com/firmware/lenowow/2022/Tab_P11_Pro_2nd_Gen/' }
-];
