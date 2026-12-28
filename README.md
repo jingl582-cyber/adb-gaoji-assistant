@@ -1,3 +1,12 @@
+> 📌 **仓库已迁移**
+>
+> 本仓库现由 `jingl582-cyber/adb-gaoji-assistant` 维护（原 `adb-gaoji/adb-gaoji-assistant` 为旧账号，已不可登录）。
+> 版本：**v2.0.10**（2026-12-28 合并自本机安装版 app.asar 的最新源码）。
+>
+> 本仓库内容 = 旧仓库 v1.2.14 完整工程骨架（tests/scripts/docs/CI）+ 2.0.10 最新源码（+13 个新功能文件）。
+
+---
+
 <div align="center">
 
 # ADB搞机助手
